@@ -111,7 +111,7 @@ impl Generation {
         };
         let (mut session, reused, cached_next) = match resumed {
             Some((session, reused, next)) => (session, reused, Some(next)),
-            None => (model.session(self.loops)?, 0, None),
+            None => (model.session(self.loops, self.ids.len())?, 0, None),
         };
         let next = if reused == self.ids.len() {
             cached_next.expect("logits for the fully cached prompt")
@@ -145,7 +145,7 @@ impl Generation {
             }
             generated += 1;
             if generated < self.limit {
-                let following = greedy(&model.forward(&mut session, &[token])?)?;
+                let following = greedy(&model.decode(&mut session, token)?)?;
                 if caching {
                     tokens.push(token);
                 }

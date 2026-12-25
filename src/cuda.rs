@@ -1,12 +1,19 @@
 use anyhow::{Context, Result, ensure};
 use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
 use std::{
+    cell::Cell,
     collections::HashMap,
     ffi::{c_char, c_void},
     mem::size_of_val,
     ptr::null_mut,
     rc::Rc,
 };
+
+mod blas;
+mod graph;
+use blas::Blas;
+use graph::GraphDriver;
+pub(crate) use graph::GraphExec;
 
 type Handle = *mut c_void;
 pub(crate) type DevicePtr = u64;
@@ -15,6 +22,7 @@ macro_rules! driver {
     ($($name:ident : $symbol:literal ($($arg:ty),*);)+) => {
         struct Driver {
             _library: Library,
+            graphs: Option<GraphDriver>,
             $($name: unsafe extern "system" fn($($arg),*) -> i32,)+
         }
 
@@ -25,6 +33,11 @@ macro_rules! driver {
                     .context("load the NVIDIA CUDA driver")?;
                 Ok(unsafe {
                     Self {
+                        graphs: if std::env::var_os("DORY_CUDA_GRAPHS").is_some_and(|value| value == "0") {
+                            None
+                        } else {
+                            GraphDriver::load(&library).ok()
+                        },
                         $($name: *library.get(concat!($symbol, "\0").as_bytes())
                             .context(concat!("resolve ", $symbol))?,)+
                         _library: library,
@@ -60,6 +73,8 @@ fn check(code: i32, operation: &str) -> Result<()> {
 struct ContextHandle {
     driver: Driver,
     handle: Handle,
+    capture_stream: Cell<Handle>,
+    graph_replayed: Cell<bool>,
 }
 
 impl Drop for ContextHandle {
@@ -82,6 +97,10 @@ impl Drop for Buffer {
 
 impl Buffer {
     fn new(context: &Rc<ContextHandle>, bytes: usize) -> Result<Self> {
+        ensure!(
+            context.capture_stream.get().is_null(),
+            "cannot allocate CUDA memory during graph capture"
+        );
         let mut ptr = 0;
         check(
             unsafe { (context.driver.alloc)(&mut ptr, bytes) },
@@ -94,6 +113,10 @@ impl Buffer {
     }
 
     pub(crate) fn upload<T>(&self, data: &[T]) -> Result<()> {
+        ensure!(
+            self.context.capture_stream.get().is_null(),
+            "upload input before capturing a CUDA graph"
+        );
         check(
             unsafe {
                 (self.context.driver.upload)(self.ptr, data.as_ptr().cast(), size_of_val(data))
@@ -109,6 +132,8 @@ impl Buffer {
 
 // The CLI and serial server keep the CUDA context current on the thread that created it.
 pub struct Cuda {
+    blas: Option<Blas>,
+    n1x_gemm: bool,
     context: Rc<ContextHandle>,
     kernel: Handle,
     kernels: HashMap<&'static str, Handle>,
@@ -134,7 +159,12 @@ impl Cuda {
                 "create CUDA context",
             )?;
         }
-        let context = Rc::new(ContextHandle { driver, handle });
+        let context = Rc::new(ContextHandle {
+            driver,
+            handle,
+            capture_stream: Cell::new(null_mut()),
+            graph_replayed: Cell::new(false),
+        });
         let ptx = concat!(include_str!("matvec.ptx"), "\0");
         let (mut module, mut kernel) = (null_mut(), null_mut());
         unsafe {
@@ -147,10 +177,9 @@ impl Cuda {
                 "find CUDA matvec kernel",
             )?;
         }
-        eprintln!(
-            "CUDA device: {}",
-            String::from_utf8_lossy(&name).trim_end_matches('\0')
-        );
+        let name = String::from_utf8_lossy(&name);
+        let name = name.trim_end_matches('\0');
+        eprintln!("CUDA device: {name}");
         let mut kernels = HashMap::new();
         let mut device_module = null_mut();
         let ptx = concat!(include_str!("dory_kernels.ptx"), "\0");
@@ -159,14 +188,25 @@ impl Cuda {
             for name in [
                 "pack",
                 "gemm",
+                "gemm_tiled",
+                "gemm_n1x_mlp",
+                "merge_products",
+                "merge_relu_squared_pack",
+                "matvec_decode",
                 "rms",
                 "add",
                 "activate",
                 "blend",
                 "attention",
+                "attention_split",
+                "attention_prefill_tile",
+                "append_kv",
                 "convolve",
                 "l2",
                 "delta",
+                "delta_prepare",
+                "delta_prefill",
+                "delta_prefill_prepared",
             ] {
                 let cname = std::ffi::CString::new(name)?;
                 let mut f = null_mut();
@@ -181,7 +221,23 @@ impl Cuda {
                 "Device-resident kernels unavailable (CUDA error {code}). Using CUDA projections with host state."
             );
         }
+        let blas = if kernels.is_empty() {
+            None
+        } else {
+            Blas::load()?
+        };
+        if blas.is_some() {
+            eprintln!("cuBLAS prefill enabled (BF16 weights, two activation terms)");
+        }
+        let n1x_gemm = blas.is_some()
+            && name.starts_with("NVIDIA RTX Spark N1X")
+            && std::env::var_os("DORY_N1X_GEMM").is_some_and(|setting| setting == "1");
+        if n1x_gemm {
+            eprintln!("N1X CUDA GEMM enabled for long MLP batches");
+        }
         Ok(Rc::new(Self {
+            blas,
+            n1x_gemm,
             input: Buffer::new(&context, 12_288 * size_of::<f32>())?,
             output: Buffer::new(&context, crate::model::VOCAB * size_of::<f32>())?,
             context,
@@ -192,6 +248,22 @@ impl Cuda {
 
     pub(crate) fn resident(&self) -> bool {
         !self.kernels.is_empty()
+    }
+
+    pub(crate) fn blas_prefill(&self) -> bool {
+        self.blas.is_some()
+    }
+
+    pub(crate) fn n1x_mlp(&self, count: usize) -> bool {
+        self.n1x_gemm && count >= 448
+    }
+
+    pub(crate) fn graphs_enabled(&self) -> bool {
+        self.context.driver.graphs.is_some()
+    }
+
+    pub(crate) fn capture_graph(&self, record: impl FnOnce() -> Result<()>) -> Result<GraphExec> {
+        GraphExec::capture(&self.context, record)
     }
 
     pub(crate) fn allocate(&self, bytes: usize) -> Result<Buffer> {
@@ -214,6 +286,16 @@ impl Cuda {
     }
 
     pub(crate) fn copy(&self, dst: DevicePtr, src: DevicePtr, elements: usize) -> Result<()> {
+        let stream = self.context.capture_stream.get();
+        if !stream.is_null() {
+            let api = self
+                .context
+                .driver
+                .graphs
+                .as_ref()
+                .expect("active graph capture");
+            return api.copy(dst, src, elements * size_of::<f32>(), stream);
+        }
         check(
             unsafe { (self.context.driver.copy)(dst, src, elements * 4) },
             "copy CUDA state",
@@ -221,6 +303,10 @@ impl Cuda {
     }
 
     pub(crate) fn download(&self, src: DevicePtr, elements: usize) -> Result<Vec<f32>> {
+        ensure!(
+            self.context.capture_stream.get().is_null(),
+            "download output after replaying a CUDA graph"
+        );
         let mut out = vec![0.0; elements];
         check(
             unsafe { (self.context.driver.download)(out.as_mut_ptr().cast(), src, elements * 4) },
@@ -259,7 +345,7 @@ impl Cuda {
                     1,
                     1,
                     0,
-                    null_mut(),
+                    self.context.capture_stream.get(),
                     args.as_mut_ptr(),
                     null_mut(),
                 )
@@ -360,13 +446,73 @@ impl Matrix {
         )
     }
 
+    pub(crate) fn launch_decode(&self, input: DevicePtr, destination: DevicePtr) -> Result<()> {
+        cuda_kernel!(self.cuda, "matvec_decode", (self.rows, 1), 256;
+            self.weights.ptr(), input, destination, self.rows, self.columns)
+    }
+
+    pub(crate) fn joined_product(
+        &self,
+        input: DevicePtr,
+        scratch: DevicePtr,
+        padded: u32,
+    ) -> Result<Option<DevicePtr>> {
+        let Some(blas) = &self.cuda.blas else {
+            return Ok(None);
+        };
+        blas.project(
+            self.weights.ptr(),
+            input,
+            scratch,
+            self.rows,
+            self.columns,
+            padded as usize,
+        )?;
+        Ok(Some(scratch + u64::from(self.rows * padded) * 4))
+    }
+
+    pub(crate) fn n1x_mlp_pack(
+        &self,
+        hi: DevicePtr,
+        lo: DevicePtr,
+        packed: DevicePtr,
+        padded: u32,
+    ) -> Result<()> {
+        debug_assert_eq!((self.rows, self.columns), (12_288, 3072));
+        cuda_kernel!(self.cuda, "gemm_n1x_mlp", (self.rows.div_ceil(128), padded.div_ceil(64)), 256;
+            hi, lo, self.weights.ptr(), packed, self.columns, self.rows, padded)
+    }
+
     pub(crate) fn batched(
         &self,
         hi: DevicePtr,
         lo: DevicePtr,
         output: DevicePtr,
         count: usize,
+        joined: Option<DevicePtr>,
     ) -> Result<()> {
+        let padded = (count as u32).next_multiple_of(16);
+        let tiled = count >= 16 && self.rows >= 512 && self.columns >= 512;
+        let skinny = count >= 64 && self.rows >= 96 && self.columns >= 256;
+        let aligned = self.rows.is_multiple_of(16);
+        // The low-rank adapter expansion has a short inner dimension.
+        // Its tiled kernel finishes with one output write.
+        let adapter_up = count >= 64 && self.rows == 3072 && self.columns == 256;
+        if aligned
+            && self.rows <= 12_288
+            && (tiled || skinny)
+            && !adapter_up
+            && let Some(scratch) = joined
+            && let Some(low) = self.joined_product(hi, scratch, padded)?
+        {
+            let quads = self.rows * count as u32 / 4;
+            return cuda_kernel!(self.cuda, "merge_products", (quads.div_ceil(128), 1), 128;
+                output, scratch, low, quads);
+        }
+        if aligned && (tiled || adapter_up) {
+            return cuda_kernel!(self.cuda, "gemm_tiled", (self.rows.div_ceil(64), padded.div_ceil(64)), 256;
+                hi, lo, self.weights.ptr(), output, self.columns, self.rows, padded);
+        }
         cuda_kernel!(self.cuda, "gemm", (self.rows.div_ceil(64), (count as u32).div_ceil(16)), 128;
             hi, lo, self.weights.ptr, output, self.columns, self.rows)
     }
@@ -375,6 +521,83 @@ impl Matrix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the NVIDIA CUDA driver and a GPU"]
+    fn n1x_fused_gemm_matches_padded_reference() -> Result<()> {
+        let cuda = Cuda::new()?;
+        let (rows, width, count, padded) = (384u32, 256u32, 138u32, 144u32);
+        let weights: Vec<_> = (0..rows * width)
+            .map(|i| ((((i % 41) as f32 - 20.0) * 0.023).to_bits() >> 16) as u16)
+            .collect();
+        let matrix = Matrix::new(&cuda, &weights, rows as usize, width as usize)?;
+        let values: Vec<_> = (0..count * width)
+            .map(|i| ((i % 127) as f32 - 63.0) * 0.00671)
+            .collect();
+        let input = cuda.floats(&values)?;
+        let packed = cuda.allocate((padded * width * 4) as usize)?;
+        let hi = packed.ptr();
+        let lo = hi + u64::from(padded * width * 2);
+        let elements = (padded * rows) as usize;
+        let products = cuda.allocate(elements * 4)?;
+        let reference = cuda.allocate(elements * 4)?;
+        let result = cuda.allocate(elements * 4)?;
+        cuda_kernel!(cuda, "pack", ((padded * width).div_ceil(128), 1), 128;
+            input.ptr(), hi, lo, count * width, padded * width)?;
+        cuda_kernel!(cuda, "gemm_tiled", (rows.div_ceil(64), padded.div_ceil(64)), 256;
+            hi, lo, matrix.weights.ptr(), products.ptr(), width, rows, padded)?;
+        cuda_kernel!(cuda, "activate", ((count * rows).div_ceil(128), 1), 128;
+            products.ptr(), 0u64, rows, count * rows)?;
+        let minor = reference.ptr() + u64::from(padded * rows * 2);
+        cuda_kernel!(cuda, "pack", ((padded * rows).div_ceil(128), 1), 128;
+            products.ptr(), reference.ptr(), minor, count * rows, padded * rows)?;
+        let bits = |ptr| -> Result<Vec<_>> {
+            Ok(cuda
+                .download(ptr, elements)?
+                .into_iter()
+                .map(f32::to_bits)
+                .collect())
+        };
+        cuda_kernel!(cuda, "gemm_n1x_mlp", (rows.div_ceil(128), padded.div_ceil(64)), 256;
+            hi, lo, matrix.weights.ptr(), result.ptr(), width, rows, padded)?;
+        assert_eq!(bits(result.ptr())?, bits(reference.ptr())?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the NVIDIA CUDA driver and a GPU"]
+    fn fused_mlp_pack_matches_separate_kernels() -> Result<()> {
+        let cuda = Cuda::new()?;
+        let (count, padded) = (52u32, 64u32);
+        let high: Vec<_> = (0..count).map(|i| (i as f32 - 21.0) / 7.0).collect();
+        let low: Vec<_> = (0..count).map(|i| (i as f32 - 32.0) / 1829.0).collect();
+        let product_hi = cuda.floats(&high)?;
+        let product_lo = cuda.floats(&low)?;
+        let merged = cuda.allocate(count as usize * 4)?;
+        let reference = cuda.allocate(padded as usize * 4)?;
+        let fused = cuda.allocate(padded as usize * 4)?;
+        let (reference_hi, fused_hi) = (reference.ptr(), fused.ptr());
+        let (reference_lo, fused_lo) = (
+            reference_hi + u64::from(padded) * 2,
+            fused_hi + u64::from(padded) * 2,
+        );
+        cuda_kernel!(cuda, "merge_products", (1, 1), 128;
+            merged.ptr(), product_hi.ptr(), product_lo.ptr(), count / 4)?;
+        cuda_kernel!(cuda, "activate", (1, 1), 128; merged.ptr(), 0u64, count, count)?;
+        cuda_kernel!(cuda, "pack", (1, 1), 128;
+            merged.ptr(), reference_hi, reference_lo, count, padded)?;
+        cuda_kernel!(cuda, "merge_relu_squared_pack", (1, 1), 128;
+            product_hi.ptr(), product_lo.ptr(), fused_hi, fused_lo, count / 4, padded / 4)?;
+        let bits = |ptr| -> Result<Vec<_>> {
+            Ok(cuda
+                .download(ptr, padded as usize)?
+                .into_iter()
+                .map(f32::to_bits)
+                .collect())
+        };
+        assert_eq!(bits(reference_hi)?, bits(fused_hi)?);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the NVIDIA CUDA driver and a GPU"]
@@ -390,12 +613,19 @@ mod tests {
             .chunks_exact(columns)
             .map(|row| row.iter().zip(&input).map(|(a, b)| a * b).sum())
             .collect();
-        let matrix = Matrix::new(&Cuda::new()?, &bf16, rows, columns)?;
+        let cuda = Cuda::new()?;
+        let matrix = Matrix::new(&cuda, &bf16, rows, columns)?;
         assert_eq!(matrix.run(&input)?, reference);
         assert_eq!(
             Matrix::project(&[&matrix, &matrix], &input)?,
             reference.repeat(2)
         );
+        if cuda.resident() {
+            let device_input = cuda.floats(&input)?;
+            let device_output = cuda.zero_floats(rows)?;
+            matrix.launch_decode(device_input.ptr(), device_output.ptr())?;
+            assert_eq!(cuda.download(device_output.ptr(), rows)?, reference);
+        }
         Ok(())
     }
 }

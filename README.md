@@ -26,7 +26,9 @@ cargo run --release --locked -- weights "What is the capital of France? Answer i
 
 The arguments after the prompt set the loop count, output limit, and backend. They default to `1 32 cpu`. Pass `cuda` on Windows with a supported NVIDIA driver. Both backends use greedy decoding with thinking disabled.
 
-On Windows the CUDA backend loads the NVIDIA driver from System32 and JIT-compiles the embedded PTX. It batches prompt projections in chunks of up to 64 tokens using BF16 tensor cores with FP32 accumulation. Decode uses a BF16 matrix-vector kernel. Activations and recurrent caches stay on the GPU through the layer stack. If the driver cannot load the device-resident kernels, CUDA still accelerates large projections while the CPU handles the remaining operations. Use `cpu` to run all inference on the CPU. See the [local benchmark](BENCHMARK.md) for timings.
+On Windows the CUDA backend loads the NVIDIA driver from System32 and JIT-compiles the embedded PTX. Prefill uses shared-memory BF16 tensor-core tiles with FP32 accumulation. Single-token decode uses a BF16 matrix-vector kernel with one block per output row. Long histories use eight warps per attention head. Activations and recurrent caches stay on the GPU. Decode replays a CUDA Graph on drivers that support capture. A session captures its graph on the first decode step and again if its attention buffers grow. Set `DORY_CUDA_GRAPHS=0` to use individual kernel launches. If the driver cannot load the device-resident kernels, CUDA still accelerates large projections while the CPU handles the remaining operations. See the [local benchmark](BENCHMARK.md) for timings.
+
+For faster prefill, set `DORY_CUBLAS_DLL` to the absolute path to an installed native `cublas64_13.dll` before starting the CLI or server. Keep NVIDIA's companion DLLs in the same directory. On the RTX Spark N1X, also set `DORY_N1X_GEMM=1` to try the custom MLP up-projection kernel on long batches. It applies squared ReLU and packs the BF16 inputs for the down projection. The embedded kernels run when `DORY_CUBLAS_DLL` is unset, so the standalone installer requires only the NVIDIA driver.
 
 ## Local server
 
@@ -81,12 +83,12 @@ cargo test --release --locked -- --include-ignored --test-threads=1
 The ignored CUDA tests use the NVIDIA driver and the BF16 weights in `weights/`. The Windows ARM64 benchmark build used the `aarch64-pc-windows-gnullvm` toolchain and llvm-mingw. The Rust build embeds the PTX. After editing `src/dory_kernels.cu`, regenerate its PTX with CUDA 13.4.
 
 ```powershell
-nvcc --use-local-env --ptx -arch=compute_80 -O3 --fmad=false -o src/dory_kernels.ptx src/dory_kernels.cu
+nvcc --use-local-env --std=c++17 --ptx -arch=compute_80 -O3 --fmad=false -o src/dory_kernels.ptx src/dory_kernels.cu
 ```
 
 Run `./scripts/package-windows.ps1 -Binary ./target/aarch64-pc-windows-gnullvm/release/dory-rs.exe` after an ARM64 release build to create the installer ZIP and SHA-256 file in `dist/`. For a native MSVC build, pass `-Target aarch64-pc-windows-msvc` and the corresponding executable path.
 
-See [BENCHMARK.md](BENCHMARK.md) for the N1X results and a reproducible long-chat test. The Dory implementation follows the [NVIDIA NeMo AutoModel reference](https://github.com/NVIDIA-NeMo/Automodel/tree/main/nemo_automodel/components/models/dory2).
+See [BENCHMARK.md](BENCHMARK.md#256-token-generation-at-k2-and-k4) for the N1X comparison at K=2 and K=4 with 256 generated tokens. The Dory implementation follows the [NVIDIA NeMo AutoModel reference](https://github.com/NVIDIA-NeMo/Automodel/tree/main/nemo_automodel/components/models/dory2).
 
 ## License
 

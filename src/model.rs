@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use serde::Deserialize;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(windows)]
 mod device;
@@ -94,6 +95,8 @@ impl Layer<'_> {
 pub struct Model<'a> {
     #[cfg(windows)]
     cuda: Option<std::rc::Rc<crate::cuda::Cuda>>,
+    #[cfg(windows)]
+    device_parameters: [std::cell::OnceCell<std::rc::Rc<device::DeviceParameters>>; MAX_LOOPS],
     embedding: Matrix<'a>,
     lm_head: Matrix<'a>,
     norm: Vec<f32>,
@@ -107,11 +110,12 @@ pub struct Model<'a> {
     exit_gate: Linear<'a>,
     state_proj: Linear<'a>,
     state_alpha: Vec<f32>,
+    conditioning: [OnceLock<SessionConditioning>; MAX_LOOPS],
 }
 
 struct LayerRun {
     state: MixerState,
-    modulation: Option<Modulation>,
+    modulation: Option<Arc<Modulation>>,
 }
 
 struct Stage {
@@ -126,8 +130,19 @@ struct Entry {
 
 struct Recurrence {
     stage: Stage,
-    entry: Option<Entry>,
-    exit_gate: Vec<f32>,
+    entry: Option<Arc<Entry>>,
+    exit_gate: Arc<[f32]>,
+}
+
+struct RecurrenceConditioning {
+    layers: Vec<Option<Arc<Modulation>>>,
+    entry: Option<Arc<Entry>>,
+    exit_gate: Arc<[f32]>,
+}
+
+struct SessionConditioning {
+    loops: Vec<RecurrenceConditioning>,
+    output: Vec<Option<Arc<Modulation>>>,
 }
 
 pub struct Session {
@@ -249,6 +264,8 @@ impl<'a> Model<'a> {
                 crate::weights::Backend::Cuda(cuda) if cuda.resident() => Some(cuda.clone()),
                 _ => None,
             },
+            #[cfg(windows)]
+            device_parameters: std::array::from_fn(|_| std::cell::OnceCell::new()),
             embedding: w.matrix("model.embed_tokens.weight", VOCAB, HIDDEN)?,
             lm_head: w.matrix("lm_head.weight", VOCAB, HIDDEN)?,
             norm: w.vector("model.norm_f.weight", &[HIDDEN])?,
@@ -266,42 +283,84 @@ impl<'a> Model<'a> {
                 .into_iter()
                 .map(softplus)
                 .collect(),
+            conditioning: std::array::from_fn(|_| OnceLock::new()),
         })
     }
 
-    pub fn session(&self, loops: usize) -> Result<Session> {
-        let budget = loops as f32 / MAX_LOOPS as f32;
-        let stage = |layers: &[Layer<'_>], condition: &[f32]| -> Result<Stage> {
-            let layers = layers
-                .iter()
-                .map(|layer| {
-                    let modulation = layer
-                        .heads
-                        .as_ref()
-                        .map(|head| -> Result<_> {
-                            Ok(Modulation {
-                                scale: plus_one(head.gamma.run(condition)?),
-                                shift: head.beta.run(condition)?,
-                                output_gate: plus_one(head.gate.run(condition)?),
-                                adapter_gate: head.adapter_gate.run(condition)?,
-                            })
-                        })
-                        .transpose()?;
-                    Ok(LayerRun {
-                        state: layer.mixer.state(),
-                        modulation,
-                    })
-                })
-                .collect::<Result<_>>()?;
-            Ok(Stage { layers })
+    pub fn session(&self, loops: usize, prompt_len: usize) -> Result<Session> {
+        ensure!(
+            (1..=MAX_LOOPS).contains(&loops),
+            "loops must be 1 through {MAX_LOOPS}"
+        );
+        let slot = &self.conditioning[loops - 1];
+        let conditioning = if let Some(conditioning) = slot.get() {
+            conditioning
+        } else {
+            let prepared = self.prepare_conditioning(loops)?;
+            slot.get_or_init(|| prepared)
         };
-
-        let output_condition = self.condition(1.0, budget)?;
+        #[cfg(not(windows))]
+        let _ = prompt_len;
         let recurrent = &self.layers[INPUT..INPUT + RECURRENT];
         let mut session = Session {
             #[cfg(windows)]
             device: None,
-            input: stage(&self.layers[..INPUT], &[])?,
+            input: Stage::new(&self.layers[..INPUT], &[]),
+            loops: conditioning
+                .loops
+                .iter()
+                .map(|conditioning| Recurrence {
+                    stage: Stage::new(recurrent, &conditioning.layers),
+                    entry: conditioning.entry.clone(),
+                    exit_gate: Arc::clone(&conditioning.exit_gate),
+                })
+                .collect(),
+            output: Stage::new(&self.layers[INPUT + RECURRENT..], &conditioning.output),
+        };
+        #[cfg(windows)]
+        if let Some(cuda) = &self.cuda {
+            let slot = &self.device_parameters[loops - 1];
+            let parameters = if let Some(parameters) = slot.get() {
+                parameters
+            } else {
+                let prepared =
+                    std::rc::Rc::new(device::DeviceParameters::new(cuda, self, &session)?);
+                slot.get_or_init(|| prepared)
+            };
+            session.device = Some(device::DeviceSession::new(
+                cuda.clone(),
+                std::rc::Rc::clone(parameters),
+                prompt_len,
+            )?);
+        }
+        Ok(session)
+    }
+
+    fn prepare_conditioning(&self, loops: usize) -> Result<SessionConditioning> {
+        let budget = loops as f32 / MAX_LOOPS as f32;
+        let prepare_stage = |layers: &[Layer<'_>], condition: &[f32]| {
+            layers
+                .iter()
+                .map(|layer| {
+                    layer
+                        .heads
+                        .as_ref()
+                        .map(|head| -> Result<_> {
+                            Ok(Arc::new(Modulation {
+                                scale: plus_one(head.gamma.run(condition)?),
+                                shift: head.beta.run(condition)?,
+                                output_gate: plus_one(head.gate.run(condition)?),
+                                adapter_gate: head.adapter_gate.run(condition)?,
+                            }))
+                        })
+                        .transpose()
+                })
+                .collect::<Result<_>>()
+        };
+
+        let output_condition = self.condition(1.0, budget)?;
+        let recurrent = &self.layers[INPUT..INPUT + RECURRENT];
+        Ok(SessionConditioning {
             loops: (0..loops)
                 .map(|i| {
                     let condition = self.condition((i + 1) as f32 / loops as f32, budget)?;
@@ -310,26 +369,21 @@ impl<'a> Model<'a> {
                         exit_gate = plus_one(exit_gate);
                         None
                     } else {
-                        Some(Entry {
+                        Some(Arc::new(Entry {
                             scale: plus_one(self.entry_gamma.run(&condition)?),
                             shift: self.entry_beta.run(&condition)?,
                             mix: self.input_mix.run(&condition)?,
-                        })
+                        }))
                     };
-                    Ok(Recurrence {
-                        stage: stage(recurrent, &condition)?,
+                    Ok(RecurrenceConditioning {
+                        layers: prepare_stage(recurrent, &condition)?,
                         entry,
-                        exit_gate,
+                        exit_gate: exit_gate.into(),
                     })
                 })
                 .collect::<Result<_>>()?,
-            output: stage(&self.layers[INPUT + RECURRENT..], &output_condition)?,
-        };
-        #[cfg(windows)]
-        if let Some(cuda) = &self.cuda {
-            session.device = Some(device::DeviceSession::new(cuda.clone(), self, &session)?);
-        }
-        Ok(session)
+            output: prepare_stage(&self.layers[INPUT + RECURRENT..], &output_condition)?,
+        })
     }
 
     fn condition(&self, progress: f32, budget: f32) -> Result<Vec<f32>> {
@@ -361,6 +415,14 @@ impl<'a> Model<'a> {
         self.lm_head.run(&rms_norm(&state, &self.norm))
     }
 
+    pub(crate) fn decode(&self, session: &mut Session, token: u32) -> Result<Vec<f32>> {
+        #[cfg(windows)]
+        if let Some(device) = &mut session.device {
+            return device.decode(self, token);
+        }
+        self.forward(session, &[token])
+    }
+
     fn advance(&self, session: &mut Session, token: u32) -> Result<Vec<f32>> {
         let embedding = self.embedding.row(token as usize);
         let input = session.input.run(&self.layers[..INPUT], embedding)?;
@@ -389,7 +451,7 @@ impl<'a> Model<'a> {
                 .iter_mut()
                 .zip(output)
                 .zip(step)
-                .zip(&recurrence.exit_gate)
+                .zip(recurrence.exit_gate.iter())
             {
                 let updated = *state + step * (out - *state);
                 *state += gate * (updated - *state);
@@ -401,9 +463,22 @@ impl<'a> Model<'a> {
 }
 
 impl Stage {
+    fn new(layers: &[Layer<'_>], modulation: &[Option<Arc<Modulation>>]) -> Self {
+        debug_assert!(modulation.is_empty() || layers.len() == modulation.len());
+        let layers = layers
+            .iter()
+            .enumerate()
+            .map(|(i, layer)| LayerRun {
+                state: layer.mixer.state(),
+                modulation: modulation.get(i).cloned().flatten(),
+            })
+            .collect();
+        Self { layers }
+    }
+
     fn run(&mut self, layers: &[Layer<'_>], mut hidden: Vec<f32>) -> Result<Vec<f32>> {
         for (layer, run) in layers.iter().zip(&mut self.layers) {
-            hidden = layer.run(hidden, &mut run.state, run.modulation.as_ref())?;
+            hidden = layer.run(hidden, &mut run.state, run.modulation.as_deref())?;
         }
         Ok(hidden)
     }

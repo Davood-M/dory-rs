@@ -15,7 +15,9 @@ run "Start Dory.cmd" in %LOCALAPPDATA%\dory-rs.
    Default loops  2
 
 The API supports model listing and non-streaming chat completions. The server
-binds to loopback. It accepts text messages and greedy decoding.
+binds to loopback. It accepts text messages and greedy decoding. Set
+max_completion_tokens to 256 for longer replies. Requests can use up to
+512 output tokens within the combined 4,096-token context.
 
 If you have already downloaded NVIDIA's BF16 checkpoint, run this from
 PowerShell in the extracted ZIP folder:
