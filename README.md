@@ -1,0 +1,93 @@
+# dory-rs
+
+A small Rust inference engine and local chat server for NVIDIA Nemotron Labs Dory 2.0 4B. It loads NVIDIA's BF16 safetensors and tokenizer directly, supports 1 to 4 recurrent loops, and reuses conversation prefixes across requests. It runs on CPU or with CUDA on Windows.
+
+## Install on RTX Spark
+
+Download the Windows ARM64 ZIP from [GitHub Releases](https://github.com/Davood-M/dory-rs/releases/latest). Extract the ZIP and double-click **Install Dory.cmd**. Setup installs under `%LOCALAPPDATA%\dory-rs`, downloads the 8.25 GB BF16 checkpoint directly from NVIDIA's Hugging Face repository, and starts the server at `http://127.0.0.1:8080/v1`. The package was tested on an RTX Spark N1X laptop with 64 GiB of unified memory and NVIDIA driver 616.30.
+
+The server runs in the console. Press Ctrl+C to stop it. Run **Start Dory.cmd** in the installation folder to reopen it. The installer uses CUDA and two recurrent loops by default. To install with weights you already have, open PowerShell in the extracted folder.
+
+```powershell
+& '.\Install Dory.cmd' -CheckpointDirectory 'C:\path\to\weights'
+```
+
+Setup also accepts `-InstallOnly`, `-InstallDirectory`, `-Backend cpu`, and `-Port`. Install the NVIDIA display driver before running the CUDA build. The server executable includes the CUDA kernels and the installer uses the Windows PowerShell and curl already on the system.
+
+## Build from source
+
+Build with stable Rust and the linker for your target. Download the [NVIDIA BF16 checkpoint](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16/tree/d6a003a) with the Hugging Face CLI. The weights total about 8.24 GB.
+
+```sh
+cargo build --release --locked
+hf download nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 --revision d6a003a --local-dir weights --include config.json tokenizer.json model.safetensors.index.json "model-*.safetensors"
+cargo run --release --locked -- weights "What is the capital of France? Answer in one word." 2 8 cpu
+```
+
+The arguments after the prompt set the loop count, output limit, and backend. They default to `1 32 cpu`. Pass `cuda` on Windows with a supported NVIDIA driver. Both backends use greedy decoding with thinking disabled.
+
+On Windows the CUDA backend loads the NVIDIA driver from System32 and JIT-compiles the embedded PTX. It batches prompt projections in chunks of up to 64 tokens using BF16 tensor cores with FP32 accumulation. Decode uses a BF16 matrix-vector kernel. Activations and recurrent caches stay on the GPU through the layer stack. If the driver cannot load the device-resident kernels, CUDA still accelerates large projections while the CPU handles the remaining operations. Use `cpu` to run all inference on the CPU. See the [local benchmark](BENCHMARK.md) for timings.
+
+## Local server
+
+```powershell
+cargo run --release --locked -- serve weights cuda 8080 2
+```
+
+In a second PowerShell window:
+
+```powershell
+$url = 'http://127.0.0.1:8080/v1/chat/completions'
+$messages = @(@{ role = 'user'; content = 'Name the first five prime numbers.' })
+$body = @{ model = 'dory2'; messages = $messages; loops = 2; max_tokens = 32 }
+$first = Invoke-RestMethod $url -Method Post -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 5)
+
+$body.messages += @{ role = 'assistant'; content = $first.choices[0].message.content }
+$body.messages += @{ role = 'user'; content = 'What is the next one?' }
+$next = Invoke-RestMethod $url -Method Post -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 5)
+$next.choices[0].message.content
+$next.usage.prompt_tokens_details.cached_tokens
+```
+
+The server binds to loopback and processes one request at a time. It serves `GET /health`, `GET /v1/models`, and non-streaming `POST /v1/chat/completions`. Include an optional system message followed by alternating user and assistant turns, ending with a user turn. The model ID is `dory2`. The server accepts up to 4,096 combined prompt and output tokens, including up to 512 output tokens. Use `max_completion_tokens` or `max_tokens` to set the output limit. The server uses greedy decoding (`temperature: 0`) and reports token counts and timing.
+
+With the OpenAI Python SDK installed, set the base URL to the local server and use `local` as the SDK's API-key placeholder.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="local")
+reply = client.chat.completions.create(
+    model="dory2",
+    messages=[{"role": "user", "content": "Name the first five prime numbers."}],
+    max_completion_tokens=32,
+)
+print(reply.choices[0].message.content)
+```
+
+## Caching
+
+Full-attention layers append FP32 keys and values. Gated DeltaProduct layers keep a fixed-size recurrent matrix per value head and a short convolution history. Each pass through the recurrent block has its own state. CUDA keeps it on the GPU.
+
+Send the full message history on each follow-up. The server keeps one in-memory session. It matches token IDs and loop count against the latest cached request. It can resume at the end of the processed conversation or restore the checkpoint saved at the end of that request's prompt if the generated suffix diverges. Each successful cache-enabled request replaces the entry. Set `"cache_prompt": false` to bypass the cache for a request. The response reports skipped tokens in `usage.prompt_tokens_details.cached_tokens`.
+
+## Development
+
+```sh
+cargo test --locked
+cargo test --release --locked -- --include-ignored --test-threads=1
+```
+
+The ignored CUDA tests use the NVIDIA driver and the BF16 weights in `weights/`. The Windows ARM64 benchmark build used the `aarch64-pc-windows-gnullvm` toolchain and llvm-mingw. The Rust build embeds the PTX. After editing `src/dory_kernels.cu`, regenerate its PTX with CUDA 13.4.
+
+```powershell
+nvcc --use-local-env --ptx -arch=compute_80 -O3 --fmad=false -o src/dory_kernels.ptx src/dory_kernels.cu
+```
+
+Run `./scripts/package-windows.ps1 -Binary ./target/aarch64-pc-windows-gnullvm/release/dory-rs.exe` after an ARM64 release build to create the installer ZIP and SHA-256 file in `dist/`. For a native MSVC build, pass `-Target aarch64-pc-windows-msvc` and the corresponding executable path.
+
+See [BENCHMARK.md](BENCHMARK.md) for the N1X results and a reproducible long-chat test. The Dory implementation follows the [NVIDIA NeMo AutoModel reference](https://github.com/NVIDIA-NeMo/Automodel/tree/main/nemo_automodel/components/models/dory2).
+
+## License
+
+The engine is [MIT licensed](LICENSE). NVIDIA distributes the separately downloaded checkpoint under its [OpenMDW license](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16#license).

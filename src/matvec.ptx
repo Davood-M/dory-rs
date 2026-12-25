@@ -1,0 +1,82 @@
+.version 7.0
+.target sm_80
+.address_size 64
+
+// One warp computes one row, reading four BF16 weights per lane per iteration.
+.visible .entry matvec(
+    .param .u64 weights,
+    .param .u64 input,
+    .param .u64 output,
+    .param .u32 rows,
+    .param .u32 columns
+)
+{
+    .reg .pred %valid, %first;
+    .reg .b32 %row, %thread, %lane, %block, %warp, %rows, %cols, %column;
+    .reg .b32 %packed0, %packed1, %bits;
+    .reg .b64 %w, %x, %out, %offset, %wp, %xp;
+    .reg .f32 %sum0, %sum1, %sum2, %sum3, %weight, %value0, %value1, %value2, %value3, %other;
+
+    ld.param.u32 %rows, [rows];
+    ld.param.u32 %cols, [columns];
+    mov.u32 %thread, %tid.x;
+    mov.u32 %block, %ctaid.x;
+    and.b32 %lane, %thread, 31;
+    shr.u32 %warp, %thread, 5;
+    mad.lo.u32 %row, %block, 4, %warp;
+    setp.lt.u32 %valid, %row, %rows;
+    @!%valid ret;
+
+    ld.param.u64 %w, [weights];
+    ld.param.u64 %x, [input];
+    ld.param.u64 %out, [output];
+    mul.wide.u32 %offset, %row, %cols;
+    shl.b64 %offset, %offset, 1;
+    add.u64 %w, %w, %offset;
+    shl.b32 %column, %lane, 2;
+    mov.f32 %sum0, 0f00000000;
+    mov.f32 %sum1, 0f00000000;
+    mov.f32 %sum2, 0f00000000;
+    mov.f32 %sum3, 0f00000000;
+LOOP:
+    mul.wide.u32 %offset, %column, 2;
+    add.u64 %wp, %w, %offset;
+    mul.wide.u32 %offset, %column, 4;
+    add.u64 %xp, %x, %offset;
+    ld.global.v2.u32 {%packed0, %packed1}, [%wp];
+    ld.global.v4.f32 {%value0, %value1, %value2, %value3}, [%xp];
+    shl.b32 %bits, %packed0, 16;
+    mov.b32 %weight, %bits;
+    fma.rn.f32 %sum0, %weight, %value0, %sum0;
+    and.b32 %bits, %packed0, 0xffff0000;
+    mov.b32 %weight, %bits;
+    fma.rn.f32 %sum1, %weight, %value1, %sum1;
+    shl.b32 %bits, %packed1, 16;
+    mov.b32 %weight, %bits;
+    fma.rn.f32 %sum2, %weight, %value2, %sum2;
+    and.b32 %bits, %packed1, 0xffff0000;
+    mov.b32 %weight, %bits;
+    fma.rn.f32 %sum3, %weight, %value3, %sum3;
+    add.u32 %column, %column, 128;
+    setp.lt.u32 %valid, %column, %cols;
+    @%valid bra LOOP;
+
+    add.f32 %sum0, %sum0, %sum1;
+    add.f32 %sum2, %sum2, %sum3;
+    add.f32 %sum0, %sum0, %sum2;
+    shfl.sync.bfly.b32 %other, %sum0, 16, 31, 0xffffffff;
+    add.f32 %sum0, %sum0, %other;
+    shfl.sync.bfly.b32 %other, %sum0, 8, 31, 0xffffffff;
+    add.f32 %sum0, %sum0, %other;
+    shfl.sync.bfly.b32 %other, %sum0, 4, 31, 0xffffffff;
+    add.f32 %sum0, %sum0, %other;
+    shfl.sync.bfly.b32 %other, %sum0, 2, 31, 0xffffffff;
+    add.f32 %sum0, %sum0, %other;
+    shfl.sync.bfly.b32 %other, %sum0, 1, 31, 0xffffffff;
+    add.f32 %sum0, %sum0, %other;
+    setp.eq.u32 %first, %lane, 0;
+    mul.wide.u32 %offset, %row, 4;
+    add.u64 %out, %out, %offset;
+    @%first st.global.f32 [%out], %sum0;
+    ret;
+}

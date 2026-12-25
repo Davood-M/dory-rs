@@ -1,0 +1,30 @@
+Dory 2.0 for Windows ARM64
+=========================
+
+Tested with CUDA on an NVIDIA RTX Spark N1X laptop with 64 GiB unified memory.
+Install the NVIDIA display driver, extract the entire ZIP, then double-click
+"Install Dory.cmd". Setup runs per user and downloads roughly 8.25 GB from
+NVIDIA's Hugging Face model repository on the first run.
+
+The console hosts the API. Press Ctrl+C to stop the server. To reopen it,
+run "Start Dory.cmd" in %LOCALAPPDATA%\dory-rs.
+
+   Base URL       http://127.0.0.1:8080/v1
+   Model          dory2
+   API key        local (placeholder for SDKs)
+   Default loops  2
+
+The API supports model listing and non-streaming chat completions. The server
+binds to loopback. It accepts text messages and greedy decoding.
+
+If you have already downloaded NVIDIA's BF16 checkpoint, run this from
+PowerShell in the extracted ZIP folder:
+
+   & '.\Install Dory.cmd' -CheckpointDirectory 'C:\path\to\weights'
+
+Setup also accepts -InstallDirectory, -Backend cpu, -Port, and -InstallOnly.
+To uninstall, stop the server and remove the installation folder. The default
+folder includes any checkpoint that the installer downloaded there.
+
+The engine is MIT licensed. NVIDIA distributes the downloaded model under
+OpenMDW 1.1. Dependency notices accompany the executable.
