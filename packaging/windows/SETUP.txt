@@ -8,6 +8,8 @@ NVIDIA's Hugging Face model repository on the first run.
 
 The console hosts the API. Press Ctrl+C to stop the server. To reopen it,
 run "Start Dory.cmd" in %LOCALAPPDATA%\dory-rs.
+To upgrade, stop the current server and run "Install Dory.cmd" from the new
+ZIP. Setup reuses a valid checkpoint in the installation folder.
 
    Base URL       http://127.0.0.1:8080/v1
    Model          dory2
@@ -15,9 +17,17 @@ run "Start Dory.cmd" in %LOCALAPPDATA%\dory-rs.
    Default loops  2
 
 The API supports model listing and non-streaming chat completions. The server
-binds to loopback. It accepts text messages and greedy decoding. Set
-max_completion_tokens to 256 for longer replies. Requests can use up to
-512 output tokens within the combined 4,096-token context.
+binds to loopback. It accepts text messages and greedy decoding.
+
+Thinking is enabled by default. Chat replies return the reasoning trace in
+reasoning_content and the final answer in content. Both share the completion
+budget, which defaults to 256 tokens. Send "enable_thinking": false for direct
+answers with a default budget of 32 tokens. Set max_completion_tokens to use
+up to 512 output tokens within the combined 4,096-token context.
+
+Set loops to 1, 2, 3, or 4 in each chat request. The optional adaptive_loops
+setting can raise K during a reply. Prefixes are cached in memory separately
+for each K so an adaptive switch can reuse matching state.
 
 If you have already downloaded NVIDIA's BF16 checkpoint, run this from
 PowerShell in the extracted ZIP folder:
