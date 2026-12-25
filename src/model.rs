@@ -190,16 +190,16 @@ impl Session {
         })
     }
 
-    pub(crate) fn restore(&mut self, checkpoint: Checkpoint) -> Result<()> {
+    pub(crate) fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
         #[cfg(windows)]
         if let Some(device) = &mut self.device {
             return device.restore(
                 checkpoint.position,
-                checkpoint.device.expect("CUDA checkpoint"),
+                checkpoint.device.as_ref().expect("CUDA checkpoint"),
             );
         }
 
-        let mut recurrent = checkpoint.recurrent.into_iter();
+        let mut recurrent = checkpoint.recurrent.iter();
         for layer in self
             .input
             .layers
@@ -217,7 +217,10 @@ impl Session {
                     value.truncate(checkpoint.position * KV_WIDTH);
                 }
                 MixerState::Delta { conv, memory } => {
-                    (*conv, *memory) = recurrent.next().expect("recurrent checkpoint");
+                    let (saved_conv, saved_memory) =
+                        recurrent.next().expect("recurrent checkpoint");
+                    conv.clone_from(saved_conv);
+                    memory.clone_from(saved_memory);
                 }
                 MixerState::Mlp => {}
             }

@@ -2,11 +2,25 @@
 
 The test ran on this Surface Laptop Ultra with an NVIDIA RTX Spark N1X, driver 616.30, and 64 GiB of unified memory. The Rust engine and llama.cpp were native Windows ARM64 builds.
 
+## Warm adaptive K switches
+
+These tests run dory-rs with cuBLAS and CUDA Graph decode. Each request starts cold at K=1 and switches to K=4, with thinking off and a 64-token reply. The warm runs seed a matching K=4 state outside the timed request. The cold runs disable cache reads and writes. Each case uses three paired samples after warm-up. Switch time measures the target state lookup, restore, and any missing-token replay. The full request also includes the initial K=1 pass and output generation.
+
+| Switch case | K=4 tokens reused | Warm tokens replayed | Cold / warm switch (ms) | Cold / warm full request (s) |
+| --- | ---: | ---: | ---: | ---: |
+| First token, 42-token prompt | 42 | 0 | 161 / <0.01 | 4.417 / 4.272 |
+| First token, 2,127-token prompt | 2,127 | 0 | 2,383 / <0.01 | 7.896 / 5.507 |
+| After two output tokens, prompt cached | 42 | 2 | 150 / 223 | 4.383 / 4.387 |
+| After two output tokens, exact history cached | 44 | 0 | 162 / <0.01 | 4.433 / 4.221 |
+| First token, long follow-up with prior turn cached | 2,087 | 40 | 2,818 / 164 | 8.355 / 5.606 |
+
+Cold switches replay every token in the history at K=4. Every measured warm and cold pair returned the same token count and reply text. The short case with a two-token suffix used less replay work and had essentially the same full request latency. [Warm-switch measurements](benchmarks/n1x-warm-k-switch.csv)
+
 ## 256-token generation at K=2 and K=4
 
 This sweep uses the same 42- and 2,127-token inputs as the 32-output-token test below. The near-limit prompt has 3,812 input tokens to leave room for 256 output tokens. Each configuration has one 32-token warm-up and three cold measured requests. Decode throughput counts the 255 steps after the first token decision.
 
-dory-rs v0.1.2 uses cuBLAS, FP32 KV, and CUDA Graph replay with the experimental N1X GEMM disabled. The Dory-compatible llama.cpp build uses CUDA with all 53 layers offloaded, FlashAttention, and FP16 KV. Both use NVIDIA's 4B BF16 weights. Timings exclude model loading and llama.cpp's separate tokenization request.
+dory-rs v0.1.2 uses cuBLAS, FP32 KV, and CUDA Graph replay with the experimental N1X GEMM disabled. The Dory-compatible llama.cpp build uses CUDA with all 53 layers offloaded, FlashAttention, and FP16 KV. Both use NVIDIA's 4B BF16 weights with thinking off. Timings exclude model loading and llama.cpp's separate tokenization request.
 
 Each cell reports the dory-rs median followed by the llama.cpp median.
 
@@ -27,7 +41,7 @@ Set `DORY_CUBLAS_DLL` to the absolute path of your native CUDA 13 cuBLAS DLL and
 
 The short prompt has 42 input tokens. The long-chat prompt has 2,127 tokens, and the longer version extends it to 4,036 tokens within the server's 4,096-token limit. Each cold request generates 32 tokens with no prefix reuse. The script checks prompt counts and exact reply text across the servers, rotates the prompt lengths each round, and measures three requests per configuration after one warm-up request per prompt size.
 
-The Rust build uses cuBLAS, CUDA Graph decode, and FP32 KV. The llama.cpp build uses CUDA with all 53 layers offloaded, FlashAttention, and FP16 KV. Both use greedy decoding. Prefill ends at the first token decision, and decode throughput counts the subsequent 31 steps. Full request times exclude model loading and llama.cpp's separate tokenization request.
+The Rust build uses cuBLAS, CUDA Graph decode, and FP32 KV. The llama.cpp build uses CUDA with all 53 layers offloaded, FlashAttention, and FP16 KV. Both use greedy decoding with thinking off. Prefill ends at the first token decision, and decode throughput counts the subsequent 31 steps. Full request times exclude model loading and llama.cpp's separate tokenization request.
 
 Each cell reports the dory-rs median followed by the llama.cpp median.
 

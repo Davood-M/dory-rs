@@ -65,7 +65,7 @@ function Measure-Chat([string]$Engine, $Messages, [int]$Limit, [bool]$Cache) {
         $body = @{ prompt = @($tokens); n_predict = $Limit; temperature = 0; cache_prompt = $Cache }
     } else {
         $path = '/v1/chat/completions'
-        $body = @{ model = 'dory2'; messages = @($Messages); loops = $Loops; max_tokens = $Limit; cache_prompt = $Cache }
+        $body = @{ model = 'dory2'; messages = @($Messages); loops = $Loops; max_tokens = $Limit; cache_prompt = $Cache; enable_thinking = $false }
     }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $reply = Send-Json $path $body

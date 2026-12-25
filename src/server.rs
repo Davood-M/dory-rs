@@ -18,6 +18,7 @@ struct Chat {
     messages: Vec<Message>,
     loops: Option<usize>,
     adaptive_loops: Option<AdaptiveLoops>,
+    enable_thinking: Option<bool>,
     max_tokens: Option<usize>,
     max_completion_tokens: Option<usize>,
     stream: Option<bool>,
@@ -110,7 +111,11 @@ fn chat(
             chat.temperature.unwrap_or(0.0) == 0.0,
             "temperature must be 0 for greedy decoding"
         );
-        let limit = chat.max_completion_tokens.or(chat.max_tokens).unwrap_or(32);
+        let enable_thinking = chat.enable_thinking.unwrap_or(true);
+        let limit = chat
+            .max_completion_tokens
+            .or(chat.max_tokens)
+            .unwrap_or(if enable_thinking { 256 } else { 32 });
         ensure!(
             (1..=512).contains(&limit),
             "max_tokens must be 1 through 512"
@@ -122,6 +127,7 @@ fn chat(
             limit,
             MAX_CONTEXT,
             chat.adaptive_loops,
+            enable_thinking,
         )?;
         Ok((generation, chat.cache_prompt.unwrap_or(true)))
     })();
@@ -133,6 +139,10 @@ fn chat(
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
+                    let mut message = json!({"role": "assistant", "content": result.text});
+                    if let Some(reasoning) = result.reasoning_content {
+                        message["reasoning_content"] = json!(reasoning);
+                    }
                     (
                         200,
                         json!({
@@ -142,7 +152,7 @@ fn chat(
                             "model": MODEL_NAME,
                             "choices": [{
                                 "index": 0,
-                                "message": {"role": "assistant", "content": result.text},
+                                "message": message,
                                 "finish_reason": result.finish_reason
                             }],
                             "usage": {

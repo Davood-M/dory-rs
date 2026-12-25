@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 use tokenizers::Tokenizer;
 
+mod thinking;
+
 pub const MODEL_NAME: &str = "dory2";
 
 #[derive(Deserialize)]
@@ -35,6 +37,7 @@ struct AdaptiveStats {
     start_loops: usize,
     final_loops: usize,
     escalated_after_tokens: Option<usize>,
+    reused_tokens: usize,
     replayed_tokens: usize,
     replay_seconds: f64,
 }
@@ -52,6 +55,7 @@ impl AdaptiveRun {
                 start_loops: loops,
                 final_loops: loops,
                 escalated_after_tokens: None,
+                reused_tokens: 0,
                 replayed_tokens: 0,
                 replay_seconds: 0.0,
             },
@@ -65,6 +69,7 @@ impl AdaptiveRun {
 
 pub struct Completion {
     pub text: String,
+    pub reasoning_content: Option<String>,
     pub stats: Stats,
     pub finish_reason: &'static str,
 }
@@ -74,35 +79,80 @@ pub struct Generation {
     loops: usize,
     limit: usize,
     adaptive_loops: Option<AdaptiveLoops>,
+    thinking_end: Option<u32>,
 }
 
 #[derive(Default)]
-pub(crate) struct PrefixCache(Option<CachedSession>);
+pub(crate) struct PrefixCache([Option<CachedSession>; MAX_LOOPS]);
 
 struct CachedSession {
-    loops: usize,
     tokens: Vec<u32>,
+    active: ActiveSession,
+}
+
+#[derive(Clone, Copy)]
+struct Prediction {
+    token: u32,
+    margin: f32,
+}
+
+struct SavedPrefix {
+    checkpoint: Checkpoint,
+    next: Prediction,
+}
+
+struct ActiveSession {
+    loops: usize,
     session: Session,
-    next: u32,
-    prompt: Checkpoint,
-    prompt_next: u32,
+    next: Prediction,
+    prefix: Option<SavedPrefix>,
+}
+
+impl ActiveSession {
+    fn save_prefix(&mut self, position: usize) -> Result<()> {
+        if !self
+            .prefix
+            .as_ref()
+            .is_some_and(|saved| saved.checkpoint.position == position)
+        {
+            self.prefix = Some(SavedPrefix {
+                checkpoint: self.session.checkpoint(position)?,
+                next: self.next,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl PrefixCache {
-    fn resume(&mut self, ids: &[u32], loops: usize) -> Result<Option<(Session, usize, u32)>> {
-        let Some(saved) = self.0.take().filter(|saved| saved.loops == loops) else {
+    fn resume(&mut self, ids: &[u32], loops: usize) -> Result<Option<(ActiveSession, usize)>> {
+        let slot = &mut self.0[loops - 1];
+        let Some(saved) = slot.as_ref() else {
             return Ok(None);
         };
-        if ids.starts_with(&saved.tokens) {
-            return Ok(Some((saved.session, saved.tokens.len(), saved.next)));
+        let reused = if ids.starts_with(&saved.tokens) {
+            saved.tokens.len()
+        } else if let Some(prefix) = saved.active.prefix.as_ref()
+            && ids.starts_with(&saved.tokens[..prefix.checkpoint.position])
+        {
+            prefix.checkpoint.position
+        } else {
+            return Ok(None);
+        };
+
+        let saved = slot.take().expect("matched cache entry");
+        let mut active = saved.active;
+        if reused < saved.tokens.len() {
+            let prefix = active.prefix.as_ref().expect("matched prefix checkpoint");
+            active.session.restore(&prefix.checkpoint)?;
+            active.next = prefix.next;
         }
-        let position = saved.prompt.position;
-        if ids.starts_with(&saved.tokens[..position]) {
-            let mut session = saved.session;
-            session.restore(saved.prompt)?;
-            return Ok(Some((session, position, saved.prompt_next)));
-        }
-        Ok(None)
+        Ok(Some((active, reused)))
+    }
+
+    fn save(&mut self, tokens: Vec<u32>, active: ActiveSession) {
+        let slot = active.loops - 1;
+        self.0[slot] = Some(CachedSession { tokens, active });
     }
 }
 
@@ -114,6 +164,7 @@ impl Generation {
         limit: usize,
         context: usize,
         adaptive_loops: Option<AdaptiveLoops>,
+        enable_thinking: bool,
     ) -> Result<Self> {
         ensure!(
             (1..=MAX_LOOPS).contains(&loops),
@@ -130,7 +181,14 @@ impl Generation {
             );
         }
         ensure!(limit > 0, "max tokens must be positive");
-        let prompt = chat_prompt(messages)?;
+        let thinking_end = enable_thinking
+            .then(|| {
+                tokenizer.token_to_id(thinking::END_TAG).ok_or_else(|| {
+                    anyhow::anyhow!("tokenizer is missing the end-of-thinking token")
+                })
+            })
+            .transpose()?;
+        let prompt = chat_prompt(messages, enable_thinking)?;
         let encoding = tokenizer
             .encode(prompt, false)
             .map_err(|e| anyhow::anyhow!("encode prompt: {e}"))?;
@@ -148,6 +206,7 @@ impl Generation {
             loops,
             limit,
             adaptive_loops,
+            thinking_end,
         })
     }
 
@@ -155,57 +214,51 @@ impl Generation {
         self,
         model: &Model<'_>,
         tokenizer: &Tokenizer,
-        cache: Option<&mut PrefixCache>,
+        mut cache: Option<&mut PrefixCache>,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<Completion> {
         let prefill_start = Instant::now();
         let mut adaptive = self
             .adaptive_loops
             .map(|config| AdaptiveRun::new(config, self.loops));
-        // Adaptive decisions need fresh logits. Keep the fixed-depth cache available
-        // for other requests without reading or replacing it here.
-        let mut cache = cache.filter(|_| adaptive.is_none());
         let caching = cache.is_some();
-        let resumed = match cache.as_mut() {
-            Some(cache) => cache.resume(&self.ids, self.loops)?,
-            None => None,
-        };
-        let (mut session, reused, cached_next) = match resumed {
-            Some((session, reused, next)) => (session, reused, Some(next)),
-            None => (model.session(self.loops, self.ids.len())?, 0, None),
-        };
-        let next = if reused == self.ids.len() {
-            cached_next.expect("logits for the fully cached prompt")
-        } else {
-            let logits = model.forward(&mut session, &self.ids[reused..])?;
-            select_next(
-                model,
-                &mut session,
-                &logits,
-                adaptive.as_mut(),
-                &self.ids,
-                0,
-            )?
-        };
-        let prefill_seconds = prefill_start.elapsed().as_secs_f64();
-        let checkpoint = caching
-            .then(|| session.checkpoint(self.ids.len()))
-            .transpose()?;
         let prompt_tokens = self.ids.len();
+        let (mut active, reused) = prefill(
+            model,
+            cache.as_deref_mut(),
+            self.loops,
+            &self.ids,
+            adaptive.as_ref().is_some_and(AdaptiveRun::can_escalate),
+        )?;
+        maybe_escalate(
+            model,
+            &mut active,
+            cache.as_deref_mut(),
+            adaptive.as_mut(),
+            &self.ids,
+            prompt_tokens,
+        )?;
+        let prefill_seconds = prefill_start.elapsed().as_secs_f64();
+        if caching {
+            active.save_prefix(prompt_tokens)?;
+        }
         let mut tokens = self.ids;
 
         let mut decoder = tokenizer.decode_stream(true);
+        let mut thinking_ids = self.thinking_end.map(|_| Vec::new());
         let start = Instant::now();
         let mut generated = 0;
         let mut text = String::new();
-        let mut token = next;
         let mut finish_reason = "length";
         while generated < self.limit {
+            let token = active.next.token;
             if matches!(token, 2 | 11) {
                 finish_reason = "stop";
                 break;
             }
-            if let Some(piece) = decoder
+            if let Some(ids) = thinking_ids.as_mut() {
+                ids.push(token);
+            } else if let Some(piece) = decoder
                 .step(token)
                 .map_err(|e| anyhow::anyhow!("decode token: {e}"))?
             {
@@ -214,34 +267,40 @@ impl Generation {
             }
             generated += 1;
             if generated < self.limit {
-                let logits = model.decode(&mut session, token)?;
-                if caching || adaptive.as_ref().is_some_and(AdaptiveRun::can_escalate) {
+                let logits = model.decode(&mut active.session, token)?;
+                let can_escalate = adaptive.as_ref().is_some_and(AdaptiveRun::can_escalate);
+                if caching || can_escalate {
                     tokens.push(token);
                 }
-                token = select_next(
+                active.next = predict(&logits, caching || can_escalate)?;
+                maybe_escalate(
                     model,
-                    &mut session,
-                    &logits,
+                    &mut active,
+                    cache.as_deref_mut(),
                     adaptive.as_mut(),
                     &tokens,
-                    generated,
+                    prompt_tokens,
                 )?;
             }
         }
 
+        let reasoning_content = if let Some((end, ids)) = self.thinking_end.zip(thinking_ids) {
+            let (reasoning, answer) = thinking::decode(tokenizer, &ids, end)?;
+            if !answer.is_empty() {
+                emit(&answer)?;
+            }
+            text = answer;
+            Some(reasoning)
+        } else {
+            None
+        };
         let decode_seconds = start.elapsed().as_secs_f64();
-        if let (Some(cache), Some(prompt)) = (cache, checkpoint) {
-            cache.0 = Some(CachedSession {
-                loops: self.loops,
-                tokens,
-                session,
-                next: token,
-                prompt,
-                prompt_next: next,
-            });
+        if let Some(cache) = cache {
+            cache.save(tokens, active);
         }
         Ok(Completion {
             text,
+            reasoning_content,
             stats: Stats {
                 prompt_tokens,
                 cached_prompt_tokens: reused,
@@ -255,8 +314,8 @@ impl Generation {
     }
 }
 
-// The checkpoint's chat format with thinking disabled and no tool definitions.
-fn chat_prompt(messages: &[Message]) -> Result<String> {
+// The checkpoint's chat format without tool definitions or historical reasoning.
+fn chat_prompt(messages: &[Message], enable_thinking: bool) -> Result<String> {
     let (system, turns) = match messages.split_first() {
         Some((first, rest)) if first.role == "system" => (first.content.as_str(), rest),
         _ => ("", messages),
@@ -279,38 +338,96 @@ fn chat_prompt(messages: &[Message]) -> Result<String> {
             turn.content
         ));
     }
-    prompt.push_str("<|im_start|>assistant\n<think></think>");
+    prompt.push_str("<|im_start|>assistant\n");
+    prompt.push_str(if enable_thinking {
+        "<think>\n"
+    } else {
+        "<think></think>"
+    });
     Ok(prompt)
 }
 
-fn select_next(
+fn prefill(
     model: &Model<'_>,
-    session: &mut Session,
-    logits: &[f32],
-    adaptive: Option<&mut AdaptiveRun>,
+    cache: Option<&mut PrefixCache>,
+    loops: usize,
     history: &[u32],
-    generated: usize,
-) -> Result<u32> {
-    let Some(run) = adaptive.filter(|run| run.can_escalate()) else {
-        return Ok(rank::<false>(logits)?.0);
-    };
-    let (token, margin) = rank::<true>(logits)?;
-    if margin >= run.config.min_logit_margin {
-        return Ok(token);
+    needs_margin: bool,
+) -> Result<(ActiveSession, usize)> {
+    let track_margin = needs_margin || cache.is_some();
+    let resumed = cache
+        .map(|cache| cache.resume(history, loops))
+        .transpose()?
+        .flatten();
+    if let Some((mut active, reused)) = resumed {
+        if reused < history.len() {
+            let logits = model.forward(&mut active.session, &history[reused..])?;
+            active.next = predict(&logits, track_margin)?;
+        }
+        return Ok((active, reused));
     }
 
-    // Dory conditions every pass on total K. Rebuild at the new depth using
-    // the prompt and accepted tokens before selecting a new candidate.
+    let mut session = model.session(loops, history.len())?;
+    let next = predict(&model.forward(&mut session, history)?, track_margin)?;
+    Ok((
+        ActiveSession {
+            loops,
+            session,
+            next,
+            prefix: None,
+        },
+        0,
+    ))
+}
+
+fn maybe_escalate(
+    model: &Model<'_>,
+    active: &mut ActiveSession,
+    mut cache: Option<&mut PrefixCache>,
+    adaptive: Option<&mut AdaptiveRun>,
+    history: &[u32],
+    prompt_tokens: usize,
+) -> Result<()> {
+    let Some(run) = adaptive.filter(|run| run.can_escalate()) else {
+        return Ok(());
+    };
+    if active.next.margin >= run.config.min_logit_margin {
+        return Ok(());
+    }
+
+    // Dory conditions every pass on total K. Resume only a matching checkpoint
+    // at the target depth and run the remaining accepted tokens there.
     let start = Instant::now();
     let loops = run.config.max_loops;
-    let mut upgraded = model.session(loops, history.len())?;
-    let (token, _) = rank::<false>(&model.forward(&mut upgraded, history)?)?;
-    *session = upgraded;
-    run.stats.final_loops = loops;
-    run.stats.escalated_after_tokens = Some(generated);
-    run.stats.replayed_tokens = history.len();
+    let (mut upgraded, reused) = prefill(model, cache.as_deref_mut(), loops, history, false)?;
     run.stats.replay_seconds = start.elapsed().as_secs_f64();
-    Ok(token)
+    run.stats.final_loops = loops;
+    run.stats.escalated_after_tokens = Some(history.len() - prompt_tokens);
+    run.stats.reused_tokens = reused;
+    run.stats.replayed_tokens = history.len() - reused;
+
+    if cache.is_some() && history.len() > prompt_tokens && upgraded.prefix.is_none() {
+        // A cold switch inside a reply can provide a new rewind point for the
+        // same accepted prefix on the next request.
+        upgraded.save_prefix(history.len())?;
+    }
+    let mut previous = std::mem::replace(active, upgraded);
+    if let Some(cache) = cache {
+        if history.len() == prompt_tokens {
+            previous.save_prefix(prompt_tokens)?;
+        }
+        cache.save(history.to_vec(), previous);
+    }
+    Ok(())
+}
+
+fn predict(logits: &[f32], track_margin: bool) -> Result<Prediction> {
+    let (token, margin) = if track_margin {
+        rank::<true>(logits)?
+    } else {
+        rank::<false>(logits)?
+    };
+    Ok(Prediction { token, margin })
 }
 
 fn rank<const MARGIN: bool>(logits: &[f32]) -> Result<(u32, f32)> {

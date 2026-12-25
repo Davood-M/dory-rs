@@ -387,7 +387,7 @@ impl DeviceSession {
         Ok(DeviceCheckpoint(data))
     }
 
-    pub(super) fn restore(&mut self, position: usize, checkpoint: DeviceCheckpoint) -> Result<()> {
+    pub(super) fn restore(&mut self, position: usize, checkpoint: &DeviceCheckpoint) -> Result<()> {
         let mut cursor = checkpoint.0.ptr();
         for (destination, count) in self.recurrent_buffers() {
             self.cuda.copy(destination, cursor, count)?;
@@ -785,7 +785,7 @@ mod tests {
             &gpu.forward(&mut serial, &continuation[1..])?,
             &decode_logits,
         );
-        batch.restore(checkpoint)?;
+        batch.restore(&checkpoint)?;
         let mut branched = gpu.session(2, prefix.len())?;
         gpu.forward(&mut branched, &prefix)?;
         for token in [55, 900, 550] {

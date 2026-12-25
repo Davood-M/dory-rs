@@ -24,7 +24,7 @@ hf download nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 --revision d6a003a --loc
 cargo run --release --locked -- weights "What is the capital of France? Answer in one word." 2 8 cpu
 ```
 
-The arguments after the prompt set the loop count, output limit, and backend. They default to `1 32 cpu`. Pass `cuda` on Windows with a supported NVIDIA driver. Both backends use greedy decoding with thinking disabled.
+The arguments after the prompt set the loop count, output limit, and backend. They default to `1 32 cpu`. Pass `cuda` on Windows with a supported NVIDIA driver. The command-line prompt uses greedy decoding with thinking disabled.
 
 On Windows the CUDA backend loads the NVIDIA driver from System32 and JIT-compiles the embedded PTX. Prefill uses shared-memory BF16 tensor-core tiles with FP32 accumulation. Single-token decode uses a BF16 matrix-vector kernel with one block per output row. Long histories use eight warps per attention head. Activations and recurrent caches stay on the GPU. Decode replays a CUDA Graph on drivers that support capture. A session captures its graph on the first decode step and again if its attention buffers grow. Set `DORY_CUDA_GRAPHS=0` to use individual kernel launches. If the driver cannot load the device-resident kernels, CUDA still accelerates large projections while the CPU handles the remaining operations. See the [local benchmark](BENCHMARK.md) for timings.
 
@@ -41,7 +41,7 @@ In a second PowerShell window:
 ```powershell
 $url = 'http://127.0.0.1:8080/v1/chat/completions'
 $messages = @(@{ role = 'user'; content = 'Name the first five prime numbers.' })
-$body = @{ model = 'dory2'; messages = $messages; loops = 2; max_tokens = 32 }
+$body = @{ model = 'dory2'; messages = $messages; loops = 2; max_tokens = 32; enable_thinking = $false }
 $first = Invoke-RestMethod $url -Method Post -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 5)
 
 $body.messages += @{ role = 'assistant'; content = $first.choices[0].message.content }
@@ -62,8 +62,9 @@ client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="local")
 reply = client.chat.completions.create(
     model="dory2",
     messages=[{"role": "user", "content": "Name the first five prime numbers."}],
-    max_completion_tokens=32,
+    max_completion_tokens=256,
 )
+print(reply.choices[0].message.reasoning_content or "")
 print(reply.choices[0].message.content)
 ```
 
@@ -78,20 +79,27 @@ Set `loops` to the starting K for a request. To let the server increase K during
   "messages": [{"role": "user", "content": "Write the integers from 1 to 100, separated by commas. Give only the list, with no explanation."}],
   "loops": 1,
   "adaptive_loops": {"max_loops": 4, "min_logit_margin": 2.0},
+  "enable_thinking": false,
   "max_completion_tokens": 256
 }
 '@ | curl.exe -sS -H 'Content-Type: application/json' --data-binary '@-' 'http://127.0.0.1:8080/v1/chat/completions'
 ```
 
-Choose `max_loops` between the starting K and 4, and use a nonnegative `min_logit_margin`. The server compares the two highest logits before emitting each token. If the difference is below the margin, it switches to `max_loops` once and keeps that depth for the rest of the reply. Dory conditions its recurrent blocks on total K, so the server rebuilds the attention and recurrent state at the new depth by replaying the prompt and the tokens it already emitted. The logit gap is a heuristic, and the replay adds work when a switch happens.
+Choose `max_loops` between the starting K and 4, and use a nonnegative `min_logit_margin`. The server compares the two highest logits before emitting each token. If the difference is below the margin, it switches to `max_loops` once and keeps that depth for the rest of the reply. Dory conditions its recurrent blocks on total K. At a switch, the server can resume matching state cached at the target K, then process only the prompt or accepted tokens missing from that state.
 
-Adaptive requests bypass the prefix cache. `timings.adaptive_loops` reports the start and final K, how many tokens were emitted before the switch, and the replay cost. A switch before the first token is counted in prefill time. A later switch is counted in decode time.
+To warm a later switch, send a fixed-depth request for the same prompt at the target K with `max_completion_tokens: 1`. `timings.adaptive_loops` reports the start and final K, how many tokens were emitted before the switch, the target-depth `reused_tokens` and `replayed_tokens`, and the replay cost. `usage.prompt_tokens_details.cached_tokens` reports reuse at the starting K. A switch before the first token is counted in prefill time. A later switch is counted in decode time.
+
+### Thinking output
+
+The chat server enables thinking by default at both fixed and adaptive loop depths. Send `"enable_thinking": false` for a direct answer. With the OpenAI Python SDK, pass that option through `extra_body={"enable_thinking": False}`. When you omit the completion limit, the server budgets 256 tokens with thinking enabled and 32 for a direct answer.
+
+The trace appears in `choices[0].message.reasoning_content` and the final answer in `choices[0].message.content`. Both count toward the same completion token limit. If Dory runs out of tokens during the trace, the response returns the partial trace and empty `content` with `finish_reason: "length"`. Send the final answer as the assistant's `content` on follow-ups. Dory's default template omits earlier traces from the prompt. [NVIDIA Dory chat template](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16/blob/main/chat_template.jinja)
 
 ## Caching
 
 Full-attention layers append FP32 keys and values. Gated DeltaProduct layers keep a fixed-size recurrent matrix per value head and a short convolution history. Each pass through the recurrent block has its own state. CUDA keeps it on the GPU.
 
-Send the full message history on each follow-up. The server keeps one in-memory session. It matches token IDs and loop count against the latest cached request. It can resume at the end of the processed conversation or restore the checkpoint saved at the end of that request's prompt if the generated suffix diverges. Each successful cache-enabled, fixed-depth request replaces the entry. Set `"cache_prompt": false` to bypass the cache for a request. The response reports skipped tokens in `usage.prompt_tokens_details.cached_tokens`.
+Send the full message history on each follow-up. The server keeps one in-memory session per K and matches token IDs against the cached session at the requested depth. It can resume at the end of the cached history or restore a matching earlier checkpoint if the suffix diverges. Adaptive requests can save state at both depths. Set `"cache_prompt": false` to bypass cache reads and writes for a request.
 
 ## Development
 

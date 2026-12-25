@@ -83,7 +83,7 @@ fn main() -> Result<()> {
             content: prompt,
         }];
         generation = Some(Generation::prepare(
-            &tokenizer, &messages, loops, limit, 262_144, None,
+            &tokenizer, &messages, loops, limit, 262_144, None, false,
         )?);
         args.next()
     };
