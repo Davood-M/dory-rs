@@ -19,6 +19,48 @@ pub struct Stats {
     pub completion_tokens: usize,
     pub prefill_seconds: f64,
     pub decode_seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adaptive_loops: Option<AdaptiveStats>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdaptiveLoops {
+    max_loops: usize,
+    min_logit_margin: f32,
+}
+
+#[derive(Serialize)]
+struct AdaptiveStats {
+    start_loops: usize,
+    final_loops: usize,
+    escalated_after_tokens: Option<usize>,
+    replayed_tokens: usize,
+    replay_seconds: f64,
+}
+
+struct AdaptiveRun {
+    config: AdaptiveLoops,
+    stats: AdaptiveStats,
+}
+
+impl AdaptiveRun {
+    fn new(config: AdaptiveLoops, loops: usize) -> Self {
+        Self {
+            config,
+            stats: AdaptiveStats {
+                start_loops: loops,
+                final_loops: loops,
+                escalated_after_tokens: None,
+                replayed_tokens: 0,
+                replay_seconds: 0.0,
+            },
+        }
+    }
+
+    fn can_escalate(&self) -> bool {
+        self.stats.final_loops < self.config.max_loops && self.config.min_logit_margin > 0.0
+    }
 }
 
 pub struct Completion {
@@ -31,6 +73,7 @@ pub struct Generation {
     ids: Vec<u32>,
     loops: usize,
     limit: usize,
+    adaptive_loops: Option<AdaptiveLoops>,
 }
 
 #[derive(Default)]
@@ -64,17 +107,28 @@ impl PrefixCache {
 }
 
 impl Generation {
-    pub fn prepare(
+    pub(crate) fn prepare(
         tokenizer: &Tokenizer,
         messages: &[Message],
         loops: usize,
         limit: usize,
         context: usize,
+        adaptive_loops: Option<AdaptiveLoops>,
     ) -> Result<Self> {
         ensure!(
             (1..=MAX_LOOPS).contains(&loops),
             "loops must be 1 through {MAX_LOOPS}"
         );
+        if let Some(config) = &adaptive_loops {
+            ensure!(
+                (loops..=MAX_LOOPS).contains(&config.max_loops),
+                "adaptive_loops.max_loops must be between loops and {MAX_LOOPS}"
+            );
+            ensure!(
+                config.min_logit_margin.is_finite() && config.min_logit_margin >= 0.0,
+                "adaptive_loops.min_logit_margin must be finite and nonnegative"
+            );
+        }
         ensure!(limit > 0, "max tokens must be positive");
         let prompt = chat_prompt(messages)?;
         let encoding = tokenizer
@@ -93,6 +147,7 @@ impl Generation {
             ids: ids.to_vec(),
             loops,
             limit,
+            adaptive_loops,
         })
     }
 
@@ -100,10 +155,16 @@ impl Generation {
         self,
         model: &Model<'_>,
         tokenizer: &Tokenizer,
-        mut cache: Option<&mut PrefixCache>,
+        cache: Option<&mut PrefixCache>,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<Completion> {
         let prefill_start = Instant::now();
+        let mut adaptive = self
+            .adaptive_loops
+            .map(|config| AdaptiveRun::new(config, self.loops));
+        // Adaptive decisions need fresh logits. Keep the fixed-depth cache available
+        // for other requests without reading or replacing it here.
+        let mut cache = cache.filter(|_| adaptive.is_none());
         let caching = cache.is_some();
         let resumed = match cache.as_mut() {
             Some(cache) => cache.resume(&self.ids, self.loops)?,
@@ -116,7 +177,15 @@ impl Generation {
         let next = if reused == self.ids.len() {
             cached_next.expect("logits for the fully cached prompt")
         } else {
-            greedy(&model.forward(&mut session, &self.ids[reused..])?)?
+            let logits = model.forward(&mut session, &self.ids[reused..])?;
+            select_next(
+                model,
+                &mut session,
+                &logits,
+                adaptive.as_mut(),
+                &self.ids,
+                0,
+            )?
         };
         let prefill_seconds = prefill_start.elapsed().as_secs_f64();
         let checkpoint = caching
@@ -145,11 +214,18 @@ impl Generation {
             }
             generated += 1;
             if generated < self.limit {
-                let following = greedy(&model.decode(&mut session, token)?)?;
-                if caching {
+                let logits = model.decode(&mut session, token)?;
+                if caching || adaptive.as_ref().is_some_and(AdaptiveRun::can_escalate) {
                     tokens.push(token);
                 }
-                token = following;
+                token = select_next(
+                    model,
+                    &mut session,
+                    &logits,
+                    adaptive.as_mut(),
+                    &tokens,
+                    generated,
+                )?;
             }
         }
 
@@ -172,6 +248,7 @@ impl Generation {
                 completion_tokens: generated,
                 prefill_seconds,
                 decode_seconds,
+                adaptive_loops: adaptive.map(|run| run.stats),
             },
             finish_reason,
         })
@@ -206,16 +283,67 @@ fn chat_prompt(messages: &[Message]) -> Result<String> {
     Ok(prompt)
 }
 
-fn greedy(logits: &[f32]) -> Result<u32> {
+fn select_next(
+    model: &Model<'_>,
+    session: &mut Session,
+    logits: &[f32],
+    adaptive: Option<&mut AdaptiveRun>,
+    history: &[u32],
+    generated: usize,
+) -> Result<u32> {
+    let Some(run) = adaptive.filter(|run| run.can_escalate()) else {
+        return Ok(rank::<false>(logits)?.0);
+    };
+    let (token, margin) = rank::<true>(logits)?;
+    if margin >= run.config.min_logit_margin {
+        return Ok(token);
+    }
+
+    // Dory conditions every pass on total K. Rebuild at the new depth using
+    // the prompt and accepted tokens before selecting a new candidate.
+    let start = Instant::now();
+    let loops = run.config.max_loops;
+    let mut upgraded = model.session(loops, history.len())?;
+    let (token, _) = rank::<false>(&model.forward(&mut upgraded, history)?)?;
+    *session = upgraded;
+    run.stats.final_loops = loops;
+    run.stats.escalated_after_tokens = Some(generated);
+    run.stats.replayed_tokens = history.len();
+    run.stats.replay_seconds = start.elapsed().as_secs_f64();
+    Ok(token)
+}
+
+fn rank<const MARGIN: bool>(logits: &[f32]) -> Result<(u32, f32)> {
     let mut best = (0, f32::NEG_INFINITY);
+    let mut runner_up = f32::NEG_INFINITY;
     for (id, &logit) in logits.iter().enumerate() {
         ensure!(
             logit.is_finite(),
             "model produced a non-finite logit at token {id}"
         );
         if logit > best.1 {
+            if MARGIN {
+                runner_up = best.1;
+            }
             best = (id as u32, logit);
+        } else if MARGIN && logit > runner_up {
+            runner_up = logit;
         }
     }
-    Ok(best.0)
+    Ok((best.0, if MARGIN { best.1 - runner_up } else { 0.0 }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rank;
+    use anyhow::Result;
+
+    #[test]
+    fn ranking_keeps_the_greedy_tie_break_and_measures_the_top_two_gap() -> Result<()> {
+        assert_eq!(rank::<true>(&[5.0, 1.0, 4.0, 8.0, 7.0])?, (3, 1.0));
+        let tied = [0.0, 3.0, 1.0, 3.0];
+        assert_eq!(rank::<true>(&tied)?, (1, 0.0));
+        assert_eq!(rank::<false>(&tied)?.0, 1);
+        Ok(())
+    }
 }

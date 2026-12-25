@@ -1,5 +1,5 @@
 use crate::{
-    generate::{Generation, MODEL_NAME, Message, PrefixCache},
+    generate::{AdaptiveLoops, Generation, MODEL_NAME, Message, PrefixCache},
     model::Model,
 };
 use anyhow::{Result, ensure};
@@ -17,6 +17,7 @@ struct Chat {
     model: Option<String>,
     messages: Vec<Message>,
     loops: Option<usize>,
+    adaptive_loops: Option<AdaptiveLoops>,
     max_tokens: Option<usize>,
     max_completion_tokens: Option<usize>,
     stream: Option<bool>,
@@ -120,6 +121,7 @@ fn chat(
             chat.loops.unwrap_or(default_loops),
             limit,
             MAX_CONTEXT,
+            chat.adaptive_loops,
         )?;
         Ok((generation, chat.cache_prompt.unwrap_or(true)))
     })();

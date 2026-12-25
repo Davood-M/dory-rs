@@ -67,11 +67,31 @@ reply = client.chat.completions.create(
 print(reply.choices[0].message.content)
 ```
 
+### Adaptive loop depth
+
+Set `loops` to the starting K for a request. To let the server increase K during that reply, send an `adaptive_loops` object.
+
+```powershell
+@'
+{
+  "model": "dory2",
+  "messages": [{"role": "user", "content": "Write the integers from 1 to 100, separated by commas. Give only the list, with no explanation."}],
+  "loops": 1,
+  "adaptive_loops": {"max_loops": 4, "min_logit_margin": 2.0},
+  "max_completion_tokens": 256
+}
+'@ | curl.exe -sS -H 'Content-Type: application/json' --data-binary '@-' 'http://127.0.0.1:8080/v1/chat/completions'
+```
+
+Choose `max_loops` between the starting K and 4, and use a nonnegative `min_logit_margin`. The server compares the two highest logits before emitting each token. If the difference is below the margin, it switches to `max_loops` once and keeps that depth for the rest of the reply. Dory conditions its recurrent blocks on total K, so the server rebuilds the attention and recurrent state at the new depth by replaying the prompt and the tokens it already emitted. The logit gap is a heuristic, and the replay adds work when a switch happens.
+
+Adaptive requests bypass the prefix cache. `timings.adaptive_loops` reports the start and final K, how many tokens were emitted before the switch, and the replay cost. A switch before the first token is counted in prefill time. A later switch is counted in decode time.
+
 ## Caching
 
 Full-attention layers append FP32 keys and values. Gated DeltaProduct layers keep a fixed-size recurrent matrix per value head and a short convolution history. Each pass through the recurrent block has its own state. CUDA keeps it on the GPU.
 
-Send the full message history on each follow-up. The server keeps one in-memory session. It matches token IDs and loop count against the latest cached request. It can resume at the end of the processed conversation or restore the checkpoint saved at the end of that request's prompt if the generated suffix diverges. Each successful cache-enabled request replaces the entry. Set `"cache_prompt": false` to bypass the cache for a request. The response reports skipped tokens in `usage.prompt_tokens_details.cached_tokens`.
+Send the full message history on each follow-up. The server keeps one in-memory session. It matches token IDs and loop count against the latest cached request. It can resume at the end of the processed conversation or restore the checkpoint saved at the end of that request's prompt if the generated suffix diverges. Each successful cache-enabled, fixed-depth request replaces the entry. Set `"cache_prompt": false` to bypass the cache for a request. The response reports skipped tokens in `usage.prompt_tokens_details.cached_tokens`.
 
 ## Development
 
