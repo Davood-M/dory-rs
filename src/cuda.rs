@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
+use libloading::Library;
+#[cfg(windows)]
+use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WindowsLibrary};
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -11,12 +13,28 @@ use std::{
 
 mod blas;
 mod graph;
+#[cfg(target_os = "linux")]
+mod mapped;
 use blas::Blas;
 use graph::GraphDriver;
 pub(crate) use graph::GraphExec;
+#[cfg(target_os = "linux")]
+use mapped::{MappedWeights, WeightBudget};
 
 type Handle = *mut c_void;
 pub(crate) type DevicePtr = u64;
+
+#[cfg(windows)]
+fn load_driver_library() -> Result<Library, libloading::Error> {
+    // System32 contains the installed NVIDIA driver for this process architecture.
+    unsafe { WindowsLibrary::load_with_flags("nvcuda.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }
+        .map(Library::from)
+}
+
+#[cfg(target_os = "linux")]
+fn load_driver_library() -> Result<Library, libloading::Error> {
+    unsafe { Library::new("libcuda.so.1") }
+}
 
 macro_rules! driver {
     ($($name:ident : $symbol:literal ($($arg:ty),*);)+) => {
@@ -28,9 +46,7 @@ macro_rules! driver {
 
         impl Driver {
             fn load() -> Result<Self> {
-                // System32 contains the installed NVIDIA driver for this process architecture.
-                let library = unsafe { Library::load_with_flags("nvcuda.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }
-                    .context("load the NVIDIA CUDA driver")?;
+                let library = load_driver_library().context("load the NVIDIA CUDA driver")?;
                 Ok(unsafe {
                     Self {
                         graphs: if std::env::var_os("DORY_CUDA_GRAPHS").is_some_and(|value| value == "0") {
@@ -139,11 +155,22 @@ pub struct Cuda {
     kernels: HashMap<&'static str, Handle>,
     input: Buffer,
     output: Buffer,
+    #[cfg(target_os = "linux")]
+    weight_budget: Option<WeightBudget>,
 }
 
 impl Cuda {
     pub fn new() -> Result<Rc<Self>> {
         let driver = Driver::load()?;
+        #[cfg(target_os = "linux")]
+        let weight_budget = WeightBudget::load(&driver._library)?;
+        let flags = 0;
+        #[cfg(target_os = "linux")]
+        let flags = if weight_budget.is_some() {
+            mapped::CTX_MAP_HOST
+        } else {
+            flags
+        };
         let mut device = 0;
         let mut name = [0u8; 128];
         let mut handle = null_mut();
@@ -155,7 +182,7 @@ impl Cuda {
                 "read CUDA device name",
             )?;
             check(
-                (driver.create)(&mut handle, 0, device),
+                (driver.create)(&mut handle, flags, device),
                 "create CUDA context",
             )?;
         }
@@ -243,6 +270,8 @@ impl Cuda {
             context,
             kernel,
             kernels,
+            #[cfg(target_os = "linux")]
+            weight_budget,
         }))
     }
 
@@ -364,9 +393,39 @@ macro_rules! cuda_kernel {
 }
 pub(crate) use cuda_kernel;
 
+enum MatrixWeights {
+    Device(Buffer),
+    #[cfg(target_os = "linux")]
+    Mapped(MappedWeights),
+}
+
+impl MatrixWeights {
+    fn upload(cuda: &Cuda, weights: &[u16]) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        if let Some(budget) = &cuda.weight_budget {
+            return budget.upload(&cuda.context, weights);
+        }
+        Self::device(&cuda.context, weights)
+    }
+
+    fn device(context: &Rc<ContextHandle>, weights: &[u16]) -> Result<Self> {
+        let buffer = Buffer::new(context, size_of_val(weights))?;
+        buffer.upload(weights)?;
+        Ok(Self::Device(buffer))
+    }
+
+    fn ptr(&self) -> DevicePtr {
+        match self {
+            Self::Device(weights) => weights.ptr(),
+            #[cfg(target_os = "linux")]
+            Self::Mapped(weights) => weights.device_ptr,
+        }
+    }
+}
+
 pub struct Matrix {
     cuda: Rc<Cuda>,
-    weights: Buffer,
+    weights: MatrixWeights,
     rows: u32,
     columns: u32,
 }
@@ -381,11 +440,9 @@ impl Matrix {
             rows <= crate::model::VOCAB,
             "unsupported CUDA row count {rows}"
         );
-        let buffer = Buffer::new(&cuda.context, size_of_val(weights))?;
-        buffer.upload(weights)?;
         Ok(Self {
             cuda: Rc::clone(cuda),
-            weights: buffer,
+            weights: MatrixWeights::upload(cuda, weights)?,
             rows: rows as u32,
             columns: columns as u32,
         })
@@ -430,8 +487,9 @@ impl Matrix {
     }
 
     pub(crate) fn launch(&self, input: DevicePtr, destination: DevicePtr) -> Result<()> {
+        let weights = self.weights.ptr();
         let mut params = [
-            (&raw const self.weights.ptr).cast_mut().cast(),
+            (&raw const weights).cast_mut().cast(),
             (&raw const input).cast_mut().cast(),
             (&raw const destination).cast_mut().cast(),
             (&raw const self.rows).cast_mut().cast(),
@@ -457,6 +515,10 @@ impl Matrix {
         scratch: DevicePtr,
         padded: u32,
     ) -> Result<Option<DevicePtr>> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.weights, MatrixWeights::Mapped(_)) {
+            return Ok(None);
+        }
         let Some(blas) = &self.cuda.blas else {
             return Ok(None);
         };
@@ -514,7 +576,7 @@ impl Matrix {
                 hi, lo, self.weights.ptr(), output, self.columns, self.rows, padded);
         }
         cuda_kernel!(self.cuda, "gemm", (self.rows.div_ceil(64), (count as u32).div_ceil(16)), 128;
-            hi, lo, self.weights.ptr, output, self.columns, self.rows)
+            hi, lo, self.weights.ptr(), output, self.columns, self.rows)
     }
 }
 

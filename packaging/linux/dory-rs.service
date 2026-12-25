@@ -1,0 +1,16 @@
+[Unit]
+Description=Dory 2 BF16 OpenAI-compatible CUDA server
+StartLimitIntervalSec=10min
+StartLimitBurst=4
+
+[Service]
+Environment=DORY_CACHE_PROMPT=0
+Environment=DORY_CUDA_WEIGHT_VRAM_MIB=0
+ExecStart="%h/.local/share/dory-rs/bin/dory-rs" serve "%h/.local/share/dory-rs/checkpoints/d6a003a" cuda 18080 2
+NoNewPrivileges=yes
+UMask=0077
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=default.target

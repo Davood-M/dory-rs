@@ -44,7 +44,7 @@ pub struct Weights<'a> {
 
 pub enum Backend {
     Cpu,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     Cuda(std::rc::Rc<crate::cuda::Cuda>),
 }
 
@@ -52,10 +52,10 @@ impl Backend {
     pub fn init(name: &str) -> Result<Self> {
         match name {
             "cpu" => Ok(Self::Cpu),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             "cuda" => Ok(Self::Cuda(crate::cuda::Cuda::new()?)),
-            #[cfg(not(windows))]
-            "cuda" => bail!("this CUDA backend requires Windows"),
+            #[cfg(not(any(windows, target_os = "linux")))]
+            "cuda" => bail!("this CUDA backend requires Windows or Linux"),
             _ => bail!("backend must be cpu or cuda"),
         }
     }
@@ -70,7 +70,7 @@ pub enum Data<'a> {
 pub struct Matrix<'a> {
     data: Data<'a>,
     cols: usize,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     device: Option<crate::cuda::Matrix>,
 }
 
@@ -101,14 +101,14 @@ fn dot_values<T: Copy>(left: &[f32], right: &[T], convert: impl Fn(T) -> f32) ->
 }
 
 impl Matrix<'_> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn device(&self) -> Result<&crate::cuda::Matrix> {
         self.device.as_ref().context("missing CUDA matrix")
     }
 
     pub fn run(&self, input: &[f32]) -> Result<Vec<f32>> {
         assert_eq!(input.len(), self.cols);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(device) = &self.device {
             return device.run(input);
         }
@@ -159,7 +159,7 @@ impl Linear<'_> {
     }
 
     pub fn project<const N: usize>(layers: [&Self; N], input: &[f32]) -> Result<[Vec<f32>; N]> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(device) = layers
             .iter()
             .map(|layer| layer.matrix.device.as_ref())
@@ -227,7 +227,7 @@ impl<'a> Weights<'a> {
         Ok(Matrix {
             data,
             cols,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             device: match (&self.backend, data) {
                 (Backend::Cuda(cuda), Data::Bf16(values))
                     if ((cuda.resident()

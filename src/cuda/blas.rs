@@ -1,7 +1,9 @@
 use super::{DevicePtr, Handle};
 use anyhow::{Context, Result, ensure};
+use libloading::Library;
+#[cfg(windows)]
 use libloading::os::windows::{
-    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library,
+    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library as WindowsLibrary,
 };
 use std::{ffi::c_void, path::Path, ptr::null_mut};
 
@@ -11,6 +13,22 @@ const BF16: i32 = 14;
 const F32: i32 = 0;
 const COMPUTE_F32: i32 = 68;
 const DEFAULT_GEMM: i32 = -1;
+
+#[cfg(windows)]
+fn load_blas_library(path: &Path) -> Result<Library, libloading::Error> {
+    unsafe {
+        WindowsLibrary::load_with_flags(
+            path,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        )
+    }
+    .map(Library::from)
+}
+
+#[cfg(target_os = "linux")]
+fn load_blas_library(path: &Path) -> Result<Library, libloading::Error> {
+    unsafe { Library::new(path) }
+}
 
 type Gemm = unsafe extern "system" fn(
     Handle,
@@ -43,21 +61,19 @@ pub(super) struct Blas {
 
 impl Blas {
     pub(super) fn load() -> Result<Option<Self>> {
-        let Some(path) = std::env::var_os("DORY_CUBLAS_DLL") else {
+        let path = std::env::var_os("DORY_CUBLAS_LIB");
+        #[cfg(windows)]
+        let path = path.or_else(|| std::env::var_os("DORY_CUBLAS_DLL"));
+        let Some(path) = path else {
             return Ok(None);
         };
         let path = Path::new(&path);
         ensure!(
             path.is_absolute(),
-            "DORY_CUBLAS_DLL must be an absolute path"
+            "the cuBLAS library path must be absolute"
         );
-        let library = unsafe {
-            Library::load_with_flags(
-                path,
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-            )
-        }
-        .context("load cuBLAS and its companion DLLs")?;
+        let library = load_blas_library(path)
+            .with_context(|| format!("load cuBLAS at {}", path.display()))?;
         let create = unsafe {
             *library.get::<unsafe extern "system" fn(*mut Handle) -> i32>(b"cublasCreate_v2\0")?
         };

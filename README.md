@@ -1,6 +1,6 @@
 # dory-rs
 
-A small Rust inference engine and local chat server for NVIDIA Nemotron Labs Dory 2.0 4B. It loads NVIDIA's BF16 safetensors and tokenizer directly, supports 1 to 4 recurrent loops, and reuses conversation prefixes across requests. It runs on CPU or with CUDA on Windows.
+A small Rust inference engine and local chat server for NVIDIA Nemotron Labs Dory 2.0 4B. It loads NVIDIA's BF16 safetensors and tokenizer directly, supports 1 to 4 recurrent loops, and reuses conversation prefixes across requests. It runs on CPU and supports CUDA on Windows and Linux.
 
 ## Install on RTX Spark
 
@@ -24,11 +24,24 @@ hf download nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 --revision d6a003a --loc
 cargo run --release --locked -- weights "What is the capital of France? Answer in one word." 2 8 cpu
 ```
 
-The arguments after the prompt set the loop count, output limit, and backend. They default to `1 32 cpu`. Pass `cuda` on Windows with a supported NVIDIA driver. The command-line prompt uses greedy decoding with thinking disabled.
+The arguments after the prompt set the loop count, output limit, and backend. They default to `1 32 cpu`. Pass `cuda` on Windows or Linux with a supported NVIDIA driver. The command-line prompt uses greedy decoding with thinking disabled.
 
-On Windows the CUDA backend loads the NVIDIA driver from System32 and JIT-compiles the embedded PTX. Prefill uses shared-memory BF16 tensor-core tiles with FP32 accumulation. Single-token decode uses a BF16 matrix-vector kernel with one block per output row. Long histories use eight warps per attention head. Activations and recurrent caches stay on the GPU. Decode replays a CUDA Graph on drivers that support capture. A session captures its graph on the first decode step and again if its attention buffers grow. Set `DORY_CUDA_GRAPHS=0` to use individual kernel launches. If the driver cannot load the device-resident kernels, CUDA still accelerates large projections while the CPU handles the remaining operations. See the [local benchmark](BENCHMARK.md) for timings.
+The CUDA backend loads the NVIDIA driver from System32 on Windows or from `libcuda.so.1` on Linux and JIT-compiles the embedded PTX. Prefill uses shared-memory BF16 tensor-core tiles with FP32 accumulation. Single-token decode uses a BF16 matrix-vector kernel with one block per output row. Long histories use eight warps per attention head. Activations and recurrent caches stay on the GPU. Decode replays a CUDA Graph on drivers that support capture. A session captures its graph on the first decode step and again if its attention buffers grow. Set `DORY_CUDA_GRAPHS=0` to use individual kernel launches. If the driver cannot load the device-resident kernels, CUDA still accelerates large projections while the CPU handles the remaining operations. See the [local benchmark](BENCHMARK.md) for timings.
 
-For faster prefill, set `DORY_CUBLAS_DLL` to the absolute path to an installed native `cublas64_13.dll` before starting the CLI or server. Keep NVIDIA's companion DLLs in the same directory. On the RTX Spark N1X, also set `DORY_N1X_GEMM=1` to try the custom MLP up-projection kernel on long batches. It applies squared ReLU and packs the BF16 inputs for the down projection. The embedded kernels run when `DORY_CUBLAS_DLL` is unset, so the standalone installer requires only the NVIDIA driver.
+For faster prefill, set `DORY_CUBLAS_DLL` to the absolute path to an installed native `cublas64_13.dll` on Windows or set `DORY_CUBLAS_LIB` to an installed `libcublas.so.13` on Linux. Keep NVIDIA's companion DLLs in the same directory on Windows. On the RTX Spark N1X, also set `DORY_N1X_GEMM=1` to try the custom MLP up-projection kernel on long batches. It applies squared ReLU and packs the BF16 inputs for the down projection. The embedded kernels are the default and require only the NVIDIA driver.
+
+## Linux ARM64 with CUDA
+
+Build on DGX Spark or GB300 with stable Rust and the system C++ toolchain. The binary embeds CUDA 13.0 PTX and does not need `nvcc` at build or run time.
+
+```sh
+cargo build --locked --release
+./target/release/dory-rs serve weights cuda 18080 2
+```
+
+If other models occupy VRAM on a Linux GPU, set `DORY_CUDA_WEIGHT_VRAM_MIB` to budget device memory for the BF16 matrices. Matrices beyond that budget use CUDA-mapped pinned host memory. A budget of `0` puts all BF16 matrices in host memory and needs about 8 GiB of host RAM. CUDA still uses VRAM for the working buffers and session state. Host-backed weights can reduce throughput.
+
+For a persistent loopback server, install the binary and weights where [`packaging/linux/dory-rs.service`](packaging/linux/dory-rs.service) expects them, copy the unit into `~/.config/systemd/user/`, and run `systemctl --user enable --now dory-rs.service`. With systemd lingering enabled, the user service stays running after logout and starts at boot. The example uses host-backed weights and sets `DORY_CACHE_PROMPT=0` to disable cross-request prefix reuse for a shared gateway. The default server outside this unit leaves prefix caching enabled.
 
 ## Local server
 
@@ -108,7 +121,7 @@ cargo test --locked
 cargo test --release --locked -- --include-ignored --test-threads=1
 ```
 
-The ignored CUDA tests use the NVIDIA driver and the BF16 weights in `weights/`. The Windows ARM64 benchmark build used the `aarch64-pc-windows-gnullvm` toolchain and llvm-mingw. The Rust build embeds the PTX. After editing `src/dory_kernels.cu`, regenerate its PTX with CUDA 13.4.
+The ignored CUDA tests use the NVIDIA driver and the BF16 weights in `weights/`. The Windows ARM64 benchmark build used the `aarch64-pc-windows-gnullvm` toolchain and llvm-mingw. The Rust build embeds the PTX. After editing `src/dory_kernels.cu`, regenerate its PTX with CUDA 13.0.
 
 ```powershell
 nvcc --use-local-env --std=c++17 --ptx -arch=compute_80 -O3 --fmad=false -o src/dory_kernels.ptx src/dory_kernels.cu

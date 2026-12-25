@@ -2,7 +2,7 @@ use crate::{
     generate::{AdaptiveLoops, Generation, MODEL_NAME, Message, PrefixCache},
     model::Model,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -33,12 +33,20 @@ pub fn serve(
     port: u16,
     default_loops: usize,
 ) -> Result<()> {
+    let cache_prompt = match std::env::var("DORY_CACHE_PROMPT").as_deref() {
+        Ok("0") => false,
+        Ok("1") | Err(std::env::VarError::NotPresent) => true,
+        _ => bail!("DORY_CACHE_PROMPT must be 0 or 1"),
+    };
     let listener = Server::http(("127.0.0.1", port)).map_err(|e| anyhow::anyhow!("listen: {e}"))?;
     eprintln!(
         "Dory 2.0 on {backend} with {default_loops} default loop(s) listening on http://{}",
         listener.server_addr()
     );
-    let mut cache = PrefixCache::default();
+    let mut cache = cache_prompt.then(PrefixCache::default);
+    if !cache_prompt {
+        eprintln!("Cross-request prefix caching disabled");
+    }
     for (id, mut request) in listener.incoming_requests().enumerate() {
         let (status, body) = match (request.method(), request.url()) {
             (&Method::Get, "/health") => (
@@ -55,7 +63,7 @@ pub fn serve(
                 default_loops,
                 id,
                 &mut request,
-                &mut cache,
+                cache.as_mut(),
             ),
             _ => (404, error("endpoint not found")),
         };
@@ -77,7 +85,7 @@ fn chat(
     default_loops: usize,
     id: usize,
     request: &mut Request,
-    cache: &mut PrefixCache,
+    cache: Option<&mut PrefixCache>,
 ) -> (u16, Value) {
     let mut body = Vec::new();
     if request
@@ -133,7 +141,7 @@ fn chat(
     })();
     match generation {
         Ok((generation, cache_prompt)) => {
-            match generation.run(model, tokenizer, cache_prompt.then_some(cache), |_| Ok(())) {
+            match generation.run(model, tokenizer, cache.filter(|_| cache_prompt), |_| Ok(())) {
                 Ok(result) => {
                     let created = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)

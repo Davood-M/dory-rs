@@ -1,6 +1,6 @@
 use super::{ContextHandle, DevicePtr, Handle, check};
 use anyhow::{Context, Result, ensure};
-use libloading::os::windows::Library;
+use libloading::Library;
 use std::{ptr::null_mut, rc::Rc};
 
 const STREAM_NON_BLOCKING: u32 = 1;

@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod device;
 
 pub const VOCAB: usize = 131_072;
@@ -93,9 +93,9 @@ impl Layer<'_> {
 }
 
 pub struct Model<'a> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     cuda: Option<std::rc::Rc<crate::cuda::Cuda>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     device_parameters: [std::cell::OnceCell<std::rc::Rc<device::DeviceParameters>>; MAX_LOOPS],
     embedding: Matrix<'a>,
     lm_head: Matrix<'a>,
@@ -146,7 +146,7 @@ struct SessionConditioning {
 }
 
 pub struct Session {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     device: Option<device::DeviceSession>,
     input: Stage,
     loops: Vec<Recurrence>,
@@ -156,13 +156,13 @@ pub struct Session {
 pub(crate) struct Checkpoint {
     pub(crate) position: usize,
     recurrent: Vec<(Vec<f32>, Vec<f32>)>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     device: Option<device::DeviceCheckpoint>,
 }
 
 impl Session {
     pub(crate) fn checkpoint(&self, position: usize) -> Result<Checkpoint> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(device) = &self.device {
             return Ok(Checkpoint {
                 position,
@@ -185,13 +185,13 @@ impl Session {
         Ok(Checkpoint {
             position,
             recurrent,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             device: None,
         })
     }
 
     pub(crate) fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(device) = &mut self.device {
             return device.restore(
                 checkpoint.position,
@@ -262,12 +262,12 @@ impl<'a> Model<'a> {
             .collect::<Result<_>>()?;
 
         Ok(Self {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             cuda: match &w.backend {
                 crate::weights::Backend::Cuda(cuda) if cuda.resident() => Some(cuda.clone()),
                 _ => None,
             },
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             device_parameters: std::array::from_fn(|_| std::cell::OnceCell::new()),
             embedding: w.matrix("model.embed_tokens.weight", VOCAB, HIDDEN)?,
             lm_head: w.matrix("lm_head.weight", VOCAB, HIDDEN)?,
@@ -302,11 +302,11 @@ impl<'a> Model<'a> {
             let prepared = self.prepare_conditioning(loops)?;
             slot.get_or_init(|| prepared)
         };
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = prompt_len;
         let recurrent = &self.layers[INPUT..INPUT + RECURRENT];
         let mut session = Session {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             device: None,
             input: Stage::new(&self.layers[..INPUT], &[]),
             loops: conditioning
@@ -320,7 +320,7 @@ impl<'a> Model<'a> {
                 .collect(),
             output: Stage::new(&self.layers[INPUT + RECURRENT..], &conditioning.output),
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(cuda) = &self.cuda {
             let slot = &self.device_parameters[loops - 1];
             let parameters = if let Some(parameters) = slot.get() {
@@ -407,7 +407,7 @@ impl<'a> Model<'a> {
 
     pub fn forward(&self, session: &mut Session, tokens: &[u32]) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "forward requires at least one token");
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(device) = &mut session.device {
             return device.logits(self, tokens);
         }
@@ -419,7 +419,7 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn decode(&self, session: &mut Session, token: u32) -> Result<Vec<f32>> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(device) = &mut session.device {
             return device.decode(self, token);
         }
