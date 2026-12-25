@@ -26,5 +26,5 @@ Setup also accepts -InstallDirectory, -Backend cpu, -Port, and -InstallOnly.
 To uninstall, stop the server and remove the installation folder. The default
 folder includes any checkpoint that the installer downloaded there.
 
-The engine is MIT licensed. NVIDIA distributes the downloaded model under
+The engine is licensed under MITNC 1.0. NVIDIA distributes the downloaded model under
 OpenMDW 1.1. Dependency notices accompany the executable.

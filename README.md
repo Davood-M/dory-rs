@@ -90,4 +90,4 @@ See [BENCHMARK.md](BENCHMARK.md) for the N1X results and a reproducible long-cha
 
 ## License
 
-The engine is [MIT licensed](LICENSE). NVIDIA distributes the separately downloaded checkpoint under its [OpenMDW license](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16#license).
+Starting with v0.1.1, the engine is licensed under [MITNC 1.0](LICENSE). NVIDIA distributes the separately downloaded checkpoint under its [OpenMDW license](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16#license).

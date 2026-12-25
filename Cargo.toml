@@ -1,9 +1,9 @@
 [package]
 name = "dory-rs"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Minimal Rust inference and local chat server for NVIDIA Dory 2.0 4B"
-license = "MIT"
+license-file = "LICENSE"
 
 [dependencies]
 anyhow = "1"
